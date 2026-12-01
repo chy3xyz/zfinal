@@ -325,7 +325,7 @@ pub const Context = struct {
                 defer body_buffer.deinit(self.allocator);
 
                 var read_buf: [4096]u8 = undefined;
-                var reader = self.req.readerExpectNone(&read_buf);
+                var reader = try self.bodyReader(&read_buf);
                 try reader.appendRemaining(self.allocator, &body_buffer, .limited(self.max_body_size));
                 _ = reader.discardRemaining() catch |err| {
                     std.debug.print("context.form parsing: discardRemaining failed ({s}) — request may have leftover bytes\n", .{@errorName(err)});
@@ -905,6 +905,16 @@ pub const Context = struct {
 
     // === JSON Body ===
 
+    /// Body reader that honours `Expect: 100-continue` (Lighting G / RFC 9110).
+    /// `readerExpectNone` asserts `expect == null`; calling it with a pending
+    /// Continue expectation aborts in ReleaseSafe. Prefer this for all body reads.
+    fn bodyReader(self: *Context, buffer: []u8) std.http.Server.Request.ExpectContinueError!*std.Io.Reader {
+        if (self.req.head.expect != null) {
+            return try self.req.readerExpectContinue(buffer);
+        }
+        return self.req.readerExpectNone(buffer);
+    }
+
     /// Read request body as raw text. Consumes the body exactly once — a
     /// second call panics in Debug builds (phase contract P2) instead of
     /// silently returning an empty slice.
@@ -923,7 +933,7 @@ pub const Context = struct {
         // Snapshot headers before body invalidates iterateHeaders (lazy path).
         self.cacheHeaders();
         var read_buf: [8192]u8 = undefined;
-        var reader = self.req.readerExpectNone(&read_buf);
+        var reader = try self.bodyReader(&read_buf);
         return try reader.allocRemaining(self.allocator, std.Io.Limit.limited(self.max_body_size));
     }
 
@@ -1033,7 +1043,7 @@ pub const Context = struct {
 
         // Read request body
         var read_buf: [8192]u8 = undefined;
-        var reader = self.req.readerExpectNone(&read_buf);
+        var reader = try self.bodyReader(&read_buf);
         const body = try reader.allocRemaining(self.allocator, std.Io.Limit.limited(self.max_body_size));
         defer self.allocator.free(body);
 

@@ -1,10 +1,12 @@
 //! Keep-alive safety helpers for Zig `std.http.Server`.
 //!
-//! Upstream [zig#25017](https://github.com/ziglang/zig/issues/25017) still asserts in
-//! `discardBody` on Zig `0.17.0-dev.1422` when `keep_alive` is true and a body-bearing
-//! method lacks Content-Length / Transfer-Encoding. Production default remains
-//! `force_connection_close=true` + reverse-proxy client keep-alive
-//! (`doc/reverse_proxy.md`). These helpers harden the drain path when respond runs.
+//! Upstream [zig#25017](https://github.com/ziglang/zig/issues/25017): the
+//! `discardBody` assert on body-bearing methods without CL/TE was **removed in
+//! Zig 0.17.1** (condition is now "has TE or content_length", not
+//! `requestHasBody()`). ZFinal still defaults to `force_connection_close=true`
+//! until a KA soak harness lands — reverse-proxy client keep-alive remains the
+//! production posture (`doc/reverse_proxy.md`). These helpers harden the drain
+//! path when respond runs.
 //!
 //! Bounded drain (Lighting `maxPostHandlerReadBytes` = 256 KiB): discard at most
 //! N unread body bytes before respond; over the limit → caller must close the
@@ -28,6 +30,9 @@ pub const DrainResult = enum {
 /// Before `respond` / streaming: if the method may have a body but the client omitted
 /// length headers, treat the body as empty so `discardBody` does not assert.
 pub fn prepareRequestBodyForRespond(req: *http.Server.Request) void {
+    // Responding without reading the body: drop a pending Continue expectation
+    // so later `readerExpectNone` / discard paths do not assert.
+    req.head.expect = null;
     if (!req.head.method.requestHasBody()) return;
     if (req.server.reader.state != .received_head) return;
 

@@ -1,7 +1,7 @@
 # 反代 + 强制 Connection: close（生产最佳实践）
 
-> **目标**：在 Zig `std.http.Server` keep-alive 默认不安全（[zig#25017](https://github.com/ziglang/zig/issues/25017)，已在 `0.17.0-dev.1422` 核实仍会 assert）的前提下，  
-> **用 nginx / Caddy 对客户端做 keep-alive，对 ZFinal 保持短连接**，消掉应用层 keep-alive 风险。  
+> **目标**：在应用侧 keep-alive 尚未完成 soak 前，**用 nginx / Caddy 对客户端做 keep-alive，对 ZFinal 保持短连接**。  
+> **#25017 状态（Zig 0.17.1）**：`discardBody` 里对「有 body 方法但无 CL/TE」的 `assert` **已移除**（改为仅在有 TE/`content_length` 时 drain）。默认仍 `force_connection_close=true`，翻转前见 §9。  
 > **相关**：[scale_to_millions.md](scale_to_millions.md) · [`PRODUCTION_AUDIT.md`](../PRODUCTION_AUDIT.md) · [`examples/production/deploy/`](../examples/production/deploy/)
 
 ---
@@ -128,16 +128,16 @@ rate_limiter.trusted_proxies = &.{"127.0.0.1", "::1"};
 
 ## 9. Flipping `force_connection_close` default
 
-Zig [issue #25017](https://github.com/ziglang/zig/issues/25017) (`discardBody` assert on keep-alive) was **still present** on pinned `0.17.0-dev.1422`. Before changing ZFinal’s default to allow application-side keep-alive:
+Zig [issue #25017](https://github.com/ziglang/zig/issues/25017) (`discardBody` assert) is **fixed in Zig 0.17.1** (verified against std `Server.discardBody`: no longer asserts on `requestHasBody()` without CL/TE). Remaining gate before flipping ZFinal’s default:
 
-1. **Pin Zig** to a build where #25017 is verified fixed (re-run the `keepalive_safety` / raw-respond repro); note the version in CHANGELOG.
-2. **Soak** — fuzz/malformed POST + keep-alive under load; no process aborts.
-3. **Tests green** — `zig build test` including `src/core/keepalive_safety.zig` (must stay green).
+1. ~~**Pin Zig** where #25017 is fixed~~ — done (`.zig-version` ≥ `0.17.1`).
+2. **Soak** — fuzz/malformed POST + keep-alive under load; no process aborts (`benchmark/run_ka_soak.sh` when present).
+3. **Tests green** — `zig build test` including `keepalive_safety` (must stay green).
 4. **CI green** — full Health Stack on the pinned Zig.
-5. **Document** — update this file, `PRODUCTION_AUDIT.md`, and CHANGELOG with the flip date and migration note (nginx still recommended for TLS/client KA).
-6. **`zf check --prod`** — adjust WARN policy only after steps 1–5.
+5. **Document** — flip date + migration note here, `PRODUCTION_AUDIT.md`, CHANGELOG (nginx still recommended for TLS/client KA).
+6. **`zf check --prod`** — adjust WARN policy only after steps 2–5.
 
-Until then, leave `force_connection_close = true` as the default.
+Until soak completes, leave `force_connection_close = true` as the default.
 
 ---
 

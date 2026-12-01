@@ -1,8 +1,19 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Context = @import("../core/context.zig").Context;
 const jwt = @import("../auth/jwt.zig");
 const audit = @import("../core/audit.zig");
 const http_error = @import("../core/http_error.zig");
+
+/// Per-request stderr logging. Debug: on by default. Release*: off unless
+/// `ZF_REQUEST_LOG=1` — `std.debug.print` serializes all workers under load.
+fn requestLogEnabled() bool {
+    if (std.c.getenv("ZF_REQUEST_LOG")) |p| {
+        const v = std.mem.span(p);
+        return !(std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "false") or v.len == 0);
+    }
+    return builtin.mode == .debug;
+}
 
 pub const Handler = *const fn (*Context) anyerror!void;
 
@@ -110,8 +121,9 @@ test "interceptor chain structure" {
     try std.testing.expectEqualStrings("second", chain.interceptors.items[1].name);
 }
 
-/// Logging interceptor
+/// Logging interceptor (opt-in in Release* via `ZF_REQUEST_LOG=1`).
 pub fn loggingBefore(ctx: *Context) !bool {
+    if (!requestLogEnabled()) return true;
     const target = ctx.req.head.target;
     const method = @tagName(ctx.req.head.method);
     std.debug.print("[{s}] {s}\n", .{ method, target });
@@ -119,6 +131,7 @@ pub fn loggingBefore(ctx: *Context) !bool {
 }
 
 pub fn loggingAfter(ctx: *Context) !void {
+    if (!requestLogEnabled()) return;
     const status = @backingInt(ctx.res_status);
     std.debug.print("Response: {d}\n", .{status});
 }

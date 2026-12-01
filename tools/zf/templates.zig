@@ -56,7 +56,7 @@ pub const build_zig_zon =
     \\    .name = .{s},
     \\    .version = "0.1.0",
     \\    .fingerprint = 0xd3da709fcd7fc3,
-    \\    .minimum_zig_version = "0.17.0",
+    \\    .minimum_zig_version = "0.17.1",
     \\    .dependencies = .{{
     \\        .zfinal = .{{
     \\            .url = "https://github.com/chy3xyz/zfinal/archive/refs/tags/v0.28.2.tar.gz",
@@ -631,7 +631,7 @@ pub const github_workflow_test =
     \\      - name: Install Zig 0.17
     \\        uses: mlugg/setup-zig@v1
     \\        with:
-    \\          version: 0.17.0
+    \\          version: 0.17.1
     \\
     \\      - name: Cache Zig artifacts
     \\        uses: actions/cache@v4
@@ -711,7 +711,7 @@ pub const dockerfile =
     \\# syntax=docker/dockerfile:1.7
     \\
     \\# Stage 1: build
-    \\FROM ghcr.io/mlugg/setup-zig:0.17.0 AS build
+    \\FROM ghcr.io/mlugg/setup-zig:0.17.1 AS build
     \\WORKDIR /src
     \\COPY . .
     \\RUN zig build install -Doptimize=ReleaseSafe

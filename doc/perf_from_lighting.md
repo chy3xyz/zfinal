@@ -65,25 +65,34 @@ Prefer reverse-proxy keep-alive in production until #25017 is fixed.
     `LoggingInterceptor` prints only when `ZF_REQUEST_LOG=1` (Debug stays on).
     Avoids `std.debug.print` global lock tanking bench RPS.
 
-## Remaining portable wins (after v0.28.11)
+## What ZFinal adopted (v0.28.12+)
+
+12. **`Expect: 100-continue`** — `Context.bodyReader` uses `readerExpectContinue`
+    when `head.expect` is set (ReleaseSafe no longer asserts on body read).
+13. **Framework `LoggingInterceptor` gated** — same `ZF_REQUEST_LOG` / Debug rule
+    as blog examples.
+14. **#25017 assert gone on Zig 0.17.1** — documented; KA opt-in via
+    `ZF_FORCE_CONNECTION_CLOSE=0` on blog-single; `benchmark/run_ka_soak.sh`.
+
+## Remaining portable wins
 
 | Rank | Technique | Notes |
 |------|-----------|-------|
-| **E+** | Fully lazy optional HashMaps | null until first put; avoid Arena restore |
+| **E+** | Fully lazy optional HashMaps | Deferred — empty `init` already allocates on first put |
 | **F** | Contiguous header buf → 1–2 iovec | Blocked on `std.http.respond` |
-| **G** | `Expect: 100-continue` | Protocol correctness for large POST |
 
-### Still gated on zig#25017 + soak
+### Still gated on KA soak (not on #25017 assert)
 
-- `force_connection_close = false`（Lighting QPS 主杠杆）
+- Default `force_connection_close = false`（Lighting QPS 主杠杆；0.17.1 已可试验）
 - Pipelining leftover `copyForwards`
 - Connection-scoped `ArenaAllocator.reset(.retain_with_limit = 64KiB)`
+- KA-mode `registerConn` sharding (every KA conn still takes the global mutex)
 
 ### Suggested next
 
-1. Write-path iovec probe / KA soak harness (no default flip).
-2. Optional fully-lazy Context maps if profiling still shows HashMap init cost.
-3. Re-bench blog ReleaseSafe with loadavg in single digits; append `BASELINE.md`.
+1. Idle-machine (loadavg < 5) re-bench close + KA; promote BASELINE section.
+2. Expand `run_ka_soak.sh` fuzz corpus; then consider default flip.
+3. Write-path iovec probe if profiling shows respond overhead.
 
 ## What we did **not** copy
 

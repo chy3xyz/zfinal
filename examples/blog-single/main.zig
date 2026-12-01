@@ -314,6 +314,14 @@ pub fn main(init: std.process.Init) !void {
     defer app.deinit();
 
     app.setPort(8080);
+    // Bench / KA soak: `ZF_FORCE_CONNECTION_CLOSE=0` enables application keep-alive
+    // (Zig ≥0.17.1; do not flip framework default without soak — doc/reverse_proxy.md).
+    if (std.c.getenv("ZF_FORCE_CONNECTION_CLOSE")) |p| {
+        const v = std.mem.span(p);
+        if (std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "false")) {
+            app.setConfig(.{ .force_connection_close = false });
+        }
+    }
 
     // 添加全局拦截器
     try app.addGlobalInterceptor(LoggingInterceptor);

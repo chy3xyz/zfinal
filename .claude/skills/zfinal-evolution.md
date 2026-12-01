@@ -23,7 +23,7 @@ description: Use when working on any ZFinal development task that touches Zig 0.
 | `allocator.dupeZ(u8, s)` | `allocator.allocSentinel(u8, s.len, 0)` + `@memcpy` |
 | `std.ascii.indexOfIgnoreCase` | `std.ascii.startsWithIgnoreCase` |
 | `comptimePrint` loops | `@setEvalBranchQuota(20000)` |
-| minimum_zig_version | `"0.17.0"` |
+| minimum_zig_version | `"0.17.1"` |
 
 ## 2. 内存安全规则 (ZBP 对齐)
 
@@ -112,7 +112,7 @@ run_lib_unit_tests.expectExitCode(0);
 | 安全 | B+→A- | 路径穿越/密码/SQLi/CSRF 已加固 |
 | 性能 | A- | Fiber I/O, O(1) 路由, 预分配 |
 | 测试 | 144/146 | 2 skip (跨平台/需要外部服务) |
-| Zig 版本 | 0.17.0 | 已完全迁移 |
+| Zig 版本 | 0.17.1 | 已完全迁移 |
 
 ## 9. 已知问题
 

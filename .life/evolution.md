@@ -4,6 +4,17 @@ Chronological record of every significant change. Append-only. Newest first.
 
 ---
 
+## 2026-12-01 — v0.28.12 Zig 0.17.1 + KA/Expect + zent 0.97.4
+
+**Session**: Pin 0.17.1; then 近期/可做; then zent upgrade
+**Changes**:
+1. Toolchain pin 0.17.0 → 0.17.1; version 0.28.12; templates/docs.
+2. Framework LoggingInterceptor + zfsaas email-mock gated; Expect: 100-continue via `bodyReader`.
+3. #25017 assert gone in 0.17.1 — docs updated; `run_ka_soak.sh` + blog `ZF_FORCE_CONNECTION_CLOSE=0`.
+4. Dirty rebench appended to BASELINE (load~50); KA zbench ~43–46k vs close ~10–16k.
+5. **zent `v0.78.0` → `v0.97.4`** (root + zent-shop); no zfinal API code changes; gate-quick smoke 13/13.
+**Next**: idle rebench; expand KA soak before default flip; ship tag when asked.
+
 ## 2026-11-20 — v0.28.11 close-mode registry + example log gate
 
 **Session**: Perf regression eval (v0.28.0→0.28.10) then fix hot suspects

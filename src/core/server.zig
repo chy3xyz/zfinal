@@ -56,12 +56,11 @@ pub const ServerConfig = struct {
     /// finish`: method, path, status, duration_ms, bytes, ip). Off by default;
     /// when on, uses the configured global Logger backend.
     access_log: bool = false,
-    /// When true (default), force one-request-per-connection to avoid
-    /// Zig `http.Server` keep-alive / discardBody bugs (ziglang/zig#25017;
-    /// still asserts on 0.17.0-dev.1422). Production: keep true and put client
-    /// keep-alive on nginx/Caddy — `doc/reverse_proxy.md`.
-    /// Set false only after full body-drain coverage + upstream fix + soak tests.
-    /// Biggest throughput lever vs Lighting-style servers (true keep-alive).
+    /// When true (default), force one-request-per-connection. Zig 0.17.1 removed
+    /// the #25017 `discardBody` assert, but application-side keep-alive still
+    /// needs a soak harness before flipping the default — put client keep-alive
+    /// on nginx/Caddy (`doc/reverse_proxy.md`). Set false only after soak +
+    /// `keepalive_safety` green. Biggest throughput lever vs Lighting-style KA.
     force_connection_close: bool = true,
     /// Default `Context.compress_enabled` for responses (gzip when client accepts).
     compress_responses: bool = true,

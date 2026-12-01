@@ -1,6 +1,6 @@
-# zent-shop — ZFinal + zent（电商 + 社交，zent v0.27 主力）
+# zent-shop — ZFinal + zent（电商 + 社交，zent v0.97 主力）
 
-用 **[zent](https://github.com/chy3xyz/zent)** v0.27.0 做 schema-as-code 数据层（可作全站主力），用 **ZFinal** 做 HTTP / 插件层。
+用 **[zent](https://github.com/chy3xyz/zent)** v0.97.4 做 schema-as-code 数据层（可作全站主力），用 **ZFinal** 做 HTTP / 插件层。
 
 指南：[doc/zent.md](../../doc/zent.md) · [doc/zent-commerce-social.md](../../doc/zent-commerce-social.md)
 

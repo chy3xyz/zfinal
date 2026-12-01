@@ -131,3 +131,37 @@ reverse-proxy keep-alive posture in doc/reverse_proxy.md.
   force-close; ab shows 0 failed — tooling artifact, not server errors.
 - Framework-core edits rebuild most of the 25 example binaries (~84 s);
   application projects building a single binary are unaffected.
+
+---
+
+## 2026-12-01 — post v0.28.11 / Zig 0.17.1 (load-contaminated)
+
+| Field | Value |
+|-------|--------|
+| Date | 2026-12-01 |
+| Machine | Apple M1 Pro |
+| Zig | `0.17.1` |
+| Git | `acf2257` + dirty (Expect / logging / soak) |
+| Optimize | ReleaseSafe |
+| loadavg during run | ~48–53 (not idle — **do not treat as official**) |
+| Server | blog-single `:8080` |
+
+### HTTP GET `/api/posts`
+
+| Mode | Tool | c | RPS | Notes |
+|------|------|---|-----|-------|
+| `force_connection_close=true` | zbench | 64 | 9,757 | dirty; ab 15,994 |
+| `force_connection_close=true` | ab -k | 64 | 15,994 | Keep-Alive requests: 0 (server close) |
+| `ZF_FORCE_CONNECTION_CLOSE=0` | zbench | 16 | **46,448** | KA on; failed 192/20k (client) |
+| `ZF_FORCE_CONNECTION_CLOSE=0` | zbench | 64 | **43,258** | KA on; failed 192/20k |
+| KA soak (`benchmark/run_ka_soak.sh`) | ab -k | 32 | — | 0 failed; malformed POST survived |
+
+### Observations
+
+- Idle re-bench still required (loadavg ≫ single digits). Close-mode numbers remain
+  below the v0.28.0 22–25k band while the machine is busy — **not** a clean
+  regression verdict.
+- Application keep-alive (env opt-in on blog-single) roughly **3–4×** close-mode
+  zbench RPS on the same dirty host; zig#25017 assert is gone on 0.17.1.
+  Default stays `force_connection_close=true` until soak is promoted (see
+  `doc/reverse_proxy.md` §9).

@@ -22,6 +22,8 @@ pub const AppState = struct {
 /// Log/mock email port (Resend live left for later).
 pub const EmailSender = struct {
     pub fn send(_: *const EmailSender, to: []const u8, subject: []const u8, body: []const u8) void {
+        // Side-channel mock — opt into stderr noise with ZF_REQUEST_LOG=1.
+        if (std.c.getenv("ZF_REQUEST_LOG") == null) return;
         std.debug.print("[email-mock] to={s} subject={s} body={s}\n", .{ to, subject, body });
     }
 };

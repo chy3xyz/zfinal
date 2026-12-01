@@ -6,7 +6,7 @@
 
 *受 JFinal 启发 — 极简 API，极致性能，AI-first 设计*
 
-[![Zig](https://img.shields.io/badge/Zig-0.17.0-orange.svg)](https://ziglang.org/)
+[![Zig](https://img.shields.io/badge/Zig-0.17.1-orange.svg)](https://ziglang.org/)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Tests](https://github.com/chy3xyz/zfinal/actions/workflows/ci.yml/badge.svg)](https://github.com/chy3xyz/zfinal/actions/workflows/ci.yml)
 [![Codegen](https://img.shields.io/badge/codegen%20tests-passing-brightgreen.svg)]()

@@ -8,7 +8,7 @@
 //!      iteration (paid once per `HttpClient.init`, not per request).
 //!   2. **warm_read_sockread** — peer already wrote bytes; `sockread.readSome`.
 //!   3. **warm_read_io** — same socketpair, `stream.readWithControl(io, …)`
-//!      via Threaded (`Stream.read` is broken in std 0.17.0; see `streamRead`).
+//!      via Threaded (`Stream.read` is vectored `[][]u8` on 0.17.1; see `streamRead`).
 //!   4. **local_http_reused_io** — loopback GET via one `HttpClient` (long-lived
 //!      dedicated Io + reused `std.http.Client` / connection pool).
 //!
@@ -120,10 +120,9 @@ fn benchWarmReadSockread() !void {
 
 /// Single-shot read through the std `Io.net.Stream` path.
 ///
-/// Zig 0.17.0's `Stream.read` does not compile: its std body destructures
-/// `ReadResult`, which is a struct rather than a tuple. `readWithControl`
-/// drives the same low-level `net_read` operation, so this micro-bench still
-/// measures std's socket read path rather than zfinal's `sockread`.
+/// Zig 0.17.x `Stream.read` takes vectored `[][]u8`. This helper uses
+/// `readWithControl` so the micro-bench still measures std's `net_read` path
+/// rather than zfinal's `sockread`.
 fn streamRead(stream: std.Io.net.Stream, io: std.Io, buf: []u8) !usize {
     var data: [1][]u8 = .{buf};
     const res = try stream.readWithControl(io, &data, &.{});

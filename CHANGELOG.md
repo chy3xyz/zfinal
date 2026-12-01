@@ -2,6 +2,25 @@
 
 <!-- New changes land here; on release, move them under a new `## [x.y.z]` section. -->
 
+## [0.28.12] - 2026-12-01
+
+### Changed — Zig 0.17.1 toolchain pin
+
+- **`.zig-version` / CI / Docker** pin moves **`0.17.0` → `0.17.1`** (bug-fix release). Verified: `zig build`, `zig build test` (460 passed / 18 skipped / 0 failed), `gate-quick`.
+- **`minimum_zig_version`** in `build.zig.zon`, zf Dockerfile/CI templates, and example `build.zig.zon` files → **`0.17.1`**.
+- Includes **`acf2257`**: oneshot capture pre-inits empty `query_params` so `getPara` does not touch an undefined request.
+
+### Changed — zent `v0.78.0` → `v0.97.4`
+
+- Root + `examples/zent-shop` pins → **zent v0.97.4** (`1934308`). API-compatible for generated / shop paths — no zfinal source changes required.
+- Verified: `zig build`, `zig build test`, `test-zent-shop`, `gate-quick` smoke 13/13.
+
+### Fixed / Performance
+
+- **`Expect: 100-continue`**: `Context` body paths use `readerExpectContinue` when needed; drain clears a pending expect before respond (avoids ReleaseSafe assert in `readerExpectNone`).
+- **Framework `LoggingInterceptor`**: Release\* silent unless `ZF_REQUEST_LOG=1` (matches blog examples).
+- **zig#25017**: std `discardBody` assert removed in 0.17.1 — docs/`reverse_proxy.md` updated; default remains `force_connection_close=true` pending soak. Blog-single accepts `ZF_FORCE_CONNECTION_CLOSE=0`; `benchmark/run_ka_soak.sh` added.
+
 ## [0.28.11] - 2026-11-20
 
 ### Performance — close-mode connection registry + example logging

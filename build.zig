@@ -250,7 +250,7 @@ pub fn build(b: *std.Build) void {
         zshop_test_mod.linkSystemLibrary("sqlite3", .{});
         const zshop_tests = b.addTest(.{ .root_module = zshop_test_mod, .name = "zent-shop-tests" });
         const run_zshop_tests = b.addRunArtifact(zshop_tests);
-        const zshop_test_step = b.step("test-zent-shop", "Run zent-shop domain tests (e-commerce+social, zent v0.27)");
+        const zshop_test_step = b.step("test-zent-shop", "Run zent-shop domain tests (e-commerce+social, zent v0.97)");
         zshop_test_step.dependOn(&run_zshop_tests.step);
     }
     // RuoYi example — only when MySQL driver is enabled (needs libmysqlclient)

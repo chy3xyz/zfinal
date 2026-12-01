@@ -1,7 +1,7 @@
 # ZFinal Framework — Production Readiness Audit
 
 **Date:** 2026-08-02 (CHANGELOG / package **0.20.15**; L3/messaging + AI tools JSON fix) · toolchain refresh **2026-10-04**  
-**Zig:** `0.17.0` (released; single-sourced in repo-root `.zig-version`, mirrored by `minimum_zig_version` in `build.zig.zon`)  
+**Zig:** `0.17.1` (released; single-sourced in repo-root `.zig-version`, mirrored by `minimum_zig_version` in `build.zig.zon`)  
 **Status:** **Production-ready under the deployment contract below.**  
 **Headline score (contractual):** **9.8 / 10**  
 **Absolute score (Zig 0.17 + keep-alive default-off):** **~9.2 / 10**
@@ -33,7 +33,7 @@
 
 ## Deployment contract (required for 9.8 / 10)
 
-1. Pin Zig to the **exact** CI version (`0.17.0`, from repo-root `.zig-version`).
+1. Pin Zig to the **exact** CI version (`0.17.1`, from repo-root `.zig-version`).
 2. Terminate TLS at nginx/caddy; set proxy timeouts. **Client keep-alive at the proxy; keep `force_connection_close=true` on ZFinal** — [`doc/reverse_proxy.md`](doc/reverse_proxy.md), [`examples/production/deploy/`](examples/production/deploy/).
 3. Prefer `createRateLimitInterceptor` with `trusted_proxies` only behind known peers.
 4. Prefer `createCorsAllowlistInterceptor` — never ship `CORSInterceptor` (`*`) on credentialed APIs.
@@ -44,7 +44,7 @@
 9. Do not use `zfinal.experimental.*` without an ADR.
 10. Wire CSRF; call `shutdown.registerHandlers()` before `app.start()`.
 11. Call `app.setMetrics(&metrics)`; expose `/health` + `/metrics`.
-12. Keep `force_connection_close=true` until zig#25017 + soak tests (verified still asserts on `0.17.0-dev.1422`).
+12. Keep `force_connection_close=true` until KA soak completes (zig#25017 assert **gone in 0.17.1**; soak still required — `doc/reverse_proxy.md` §9).
 13. Set `JWT_SECRET` / `JWT_SECRET_PREVIOUS` / `JWT_ISS` / `JWT_AUD` / `CORS_ORIGIN` from the environment.
 14. Run **`zf check --prod`** before release (includes WARN heuristics for tenant SQL /
     Outbox-before-Bus).
