@@ -1128,6 +1128,24 @@ pub const ShopStore = struct {
         self.allocator.free(rows);
     }
 
+    /// Report DTO for `GroupBy` + `Aggregate` + `ScanStrict` (zent ≥0.97.5).
+    /// Field names must match SELECT aliases (`seller_id`, `count`).
+    pub const SellerCountRow = struct { seller_id: i64, count: i64 = 0 };
+
+    /// Per-seller product counts via Aggregate+ScanStrict. Caller frees with
+    /// `freeSellerCounts` (wraps `zent.codegen.deinitScanRows`).
+    pub fn countProductsBySeller(self: *@This()) !std.array_list.Managed(SellerCountRow) {
+        var q = self.client.product.Query();
+        defer q.deinit();
+        _ = try q.GroupBy(&.{"seller_id"});
+        _ = try q.Aggregate(&.{zent.codegen.AggExpr.count("count")});
+        return try q.ScanStrict(SellerCountRow);
+    }
+
+    pub fn freeSellerCounts(_: *@This(), rows: *std.array_list.Managed(SellerCountRow)) void {
+        zent.codegen.deinitScanRows(SellerCountRow, rows);
+    }
+
     /// Lifecycle hook example (zent runtime.hook): runs before every Order
     /// create. To enable: in `init`, switch `const client` → `var client`
     /// and add `client.order = client.order.withHooks(&.{.{ .op = .create,

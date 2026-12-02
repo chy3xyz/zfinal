@@ -175,8 +175,8 @@ pub fn build(b: *std.Build) void {
     zfinal_mod.addImport("build_options", log_opts.createModule());
 
     // Tests (unit)
-    // NOTE: Zig 0.17-dev server-mode test runner crashes with EndOfStream on this
-    // machine, so run the compiled test binary directly in standalone mode.
+    // NOTE: Historically Zig 0.17-dev server-mode test runner hit EndOfStream;
+    // keep addRunFile until a green addRunArtifact spike on the pinned 0.17.1.
     const lib_unit_tests = b.addTest(.{
         .root_module = zfinal_mod,
     });

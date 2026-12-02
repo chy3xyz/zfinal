@@ -118,9 +118,9 @@ rate_limiter.trusted_proxies = &.{"127.0.0.1", "::1"};
 
 **同时**满足再议（默认仍建议关）：
 
-1. 上游 Zig 修好 `discardBody` assert（#25017）且钉到该版本。
-2. ZFinal 全路径 body drain / 畸形请求强制 close 的 soak + fuzz 通过。
-3. `zf check --prod` 策略与文档同步更新。
+1. ~~上游 Zig 修好 `discardBody` assert（#25017）且钉到该版本~~ — **已完成**（Zig **0.17.1**）。
+2. ZFinal 全路径 body drain / 畸形请求强制 close 的 soak + fuzz 通过（`benchmark/run_ka_soak.sh`）。
+3. `zf check --prod` 策略与文档同步更新（翻转默认之后再改 WARN）。
 
 在此之前：**反代 keep-alive + 应用 force close = 生产默认。**
 

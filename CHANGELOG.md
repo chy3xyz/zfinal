@@ -2,6 +2,16 @@
 
 <!-- New changes land here; on release, move them under a new `## [x.y.z]` section. -->
 
+## [0.28.14] - 2026-12-02
+
+### Docs / examples — post-0.28.13 gap sweep
+
+- Align **#25017** status across `PRODUCTION_AUDIT.md` / `doc/reverse_proxy.md` §7 / best-practices: assert **fixed in Zig 0.17.1**; default remains `force_connection_close=true` until soak.
+- Baseline skip count **16 → 18** in active docs/skills; refresh health/evolution skills off `dev.1422` EndOfStream wording.
+- `doc/best_practices.md` timeline → **0.28.14** (+ 0.28.13 row).
+- Expose zent **Modify / Scan / GroupBy+Aggregate** in `doc/zent.md` §8 + `zfinal-zent-ai` skill; zent-shop `GET /api/v1/products/by_seller` + smoke **14/14**.
+- Expand `benchmark/run_ka_soak.sh` (multi-round ab -k, POST -k, malformed/chunked/Expect/huge-CL probes).
+
 ## [0.28.13] - 2026-12-02
 
 ### Changed — zent `v0.97.4` → `v0.97.6`

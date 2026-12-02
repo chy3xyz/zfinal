@@ -27,16 +27,20 @@ Configured in `CLAUDE.md`. Prefer the **productized gate** over ad-hoc command l
 
 Docs: `doc/release_and_quality_gates.md` (ADR-014). Marketplace discover: `zf market list` (ADR-015).
 
-## Known Zig 0.17-dev Quirk
+## Known Zig 0.17 test-runner note
 
-`zig build test` on Zig `0.17.0-dev.1422+e863bf3be` may crash the server-mode test runner with `EndOfStream`. `build.zig` works around this by running the compiled test binary directly:
+Pinned toolchain is **0.17.1** (repo-root `.zig-version`). Historically the
+server-mode runner could `EndOfStream`; `build.zig` still runs the compiled
+test binary via `addRunFile` (do not flip to `addRunArtifact` without a green
+spike on the pin):
 
 ```zig
 const run_lib_unit_tests = b.addRunFile(lib_unit_tests.getEmittedBin());
 run_lib_unit_tests.expectExitCode(0);
 ```
 
-If you see `failed command:` after `144 passed; 2 skipped; 0 failed.`, check the exit code. Exit 0 means tests passed; the line is cosmetic output from the build system.
+Baseline without live env: **all green, 18 skipped**. If you see `failed command:`
+after a green summary, check the exit code — exit 0 means tests passed (cosmetic).
 
 ## Quick Fixes
 
@@ -61,5 +65,5 @@ zig build gate
 ## When Tests Fail
 
 1. Read the actual test summary line (`N passed; M skipped; K failed.`)
-2. If the runner itself crashes before printing results, the Zig version likely regressed; try `0.17.0-dev.1422+e863bf3be` or the version pinned in CI / `build.zig.zon` if present.
+2. If the runner itself crashes before printing results, confirm the local Zig matches repo-root `.zig-version` (**0.17.1**).
 3. SQLite `step failed: 19` is expected noise from the constraint-violation test; it is caught and the test passes.

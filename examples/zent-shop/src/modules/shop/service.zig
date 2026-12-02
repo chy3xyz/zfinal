@@ -290,5 +290,14 @@ pub const ShopService = struct {
         if (handle.len == 0) return error.InvalidInput;
         return (try self.store.findByUniqueHandle(handle)) orelse error.UserNotFound;
     }
+
+    /// Per-seller product counts (zent GroupBy+Aggregate+ScanStrict).
+    pub fn countProductsBySeller(self: *@This()) !std.array_list.Managed(persist.ShopStore.SellerCountRow) {
+        return try self.store.countProductsBySeller();
+    }
+
+    pub fn freeSellerCounts(self: *@This(), rows: *std.array_list.Managed(persist.ShopStore.SellerCountRow)) void {
+        self.store.freeSellerCounts(rows);
+    }
     // ── end ai-edit-zone ──────────────────────────────────────────
 };

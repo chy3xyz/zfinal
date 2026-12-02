@@ -9,13 +9,13 @@
 > **9.8** assumes pinned Zig, reverse-proxy TLS/timeouts, JWT + CSRF + rate-limit
 > + security headers + request ID as in `examples/production`, CI live PG/MySQL,
 > and `zf check --prod` (0 fail on the reference example).
-> Absolute ceiling stays under 10 until Zig 0.17 stable and keep-alive is default-safe
-> (ziglang/zig#25017 — still asserts on pinned 0.17-dev; mitigated via force-close + drain + proxy).
+> Absolute ceiling stays under 10 until keep-alive is **soak-proven** as the ZFinal
+> default (ziglang/zig#25017 assert is **gone in Zig 0.17.1**; residual gate is soak +
+> docs flip — [`doc/reverse_proxy.md`](doc/reverse_proxy.md) §9).
 >
-> **2026-08-02 refresh:** `DbOutbox.drainOnce` (+ PG/MySQL live), Bus consume soaks,
-> `messaging-live` CI, production Outbox/WS, `zf check --prod` L3 heuristics, OAuth2
-> mock + optional `OAUTH2_LIVE` smoke. Keep-alive residual unchanged — flip checklist
-> still [`doc/reverse_proxy.md`](doc/reverse_proxy.md) §9.
+> **2026-12 refresh:** toolchain **0.17.1**; default remains `force_connection_close=true`
+> until `benchmark/run_ka_soak.sh` + CI soak land. Earlier 2026-08 notes (Outbox live,
+> messaging-live, OAuth2) still apply.
 
 ## Scorecard (evidence-based, 2026-08-02)
 
@@ -29,7 +29,7 @@
 | Optional (PG/MySQL/zent/messaging) | **9.7 / 10** | RobustMQ + NATS live consume soak (`messaging-live`); DbOutbox live PG/MySQL; MQTT TLS; Redis |
 | WebSocket / OAuth2 / P2P / AI (2026-08) | **~9.1–9.5** | `DbOutbox.drainOnce`+方言+live; WS `tickIdle`; OAuth2 mock/`OAUTH2_LIVE`; P2P HMAC; Quota/AI audit |
 | **Overall (contractual)** | **9.8 / 10** | Internet-facing BFF behind proxy: ready |
-| Absolute (toolchain) | **~9.2 / 10** | Zig-dev + keep-alive still default-forced |
+| Absolute (toolchain) | **~9.2 / 10** | Zig **0.17.1** pinned; keep-alive still default-forced pending soak |
 
 ## Deployment contract (required for 9.8 / 10)
 
@@ -58,8 +58,8 @@
 
 | Gap | Severity | Status |
 |-----|----------|--------|
-| Zig **0.17-dev** drift | P1 | Pin + CI |
-| Keep-alive unsafe by default | P1 | force-close + proxy KA + drain + CI regression; flip checklist in [`doc/reverse_proxy.md`](doc/reverse_proxy.md) §9; wait #25017 |
+| Zig toolchain drift | P2 | Pin `.zig-version` **0.17.1** + CI |
+| Keep-alive still default-forced | P1 | #25017 fixed in 0.17.1; force-close + proxy KA + drain + CI regression remain until soak (`benchmark/run_ka_soak.sh`) + flip checklist [`doc/reverse_proxy.md`](doc/reverse_proxy.md) §9 |
 
 ## Gaps closed (2026-08)
 

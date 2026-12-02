@@ -64,6 +64,9 @@ curl -s "$B/api/v1/feed?user_id=1&limit=5"         # 关注的作者动态，含
 curl -s "$B/api/v1/recommend?user_id=1&limit=5"    # 二级关注（好友推荐）
 
 # 完整 CRUD：update / delete
+# 报告：GroupBy+Aggregate+ScanStrict（zent ≥0.97.5）
+curl -s "$B/api/v1/products/by_seller"          # [{"seller_id":1,"count":…}, …]
+
 curl -s -X PUT "$B/api/v1/products?id=1&seller_id=1&name=WidgetPro&price_cents=2500&stock=8"
 curl -s -X DELETE "$B/api/v1/products?id=2"
 

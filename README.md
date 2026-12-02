@@ -89,7 +89,7 @@ fn index(ctx: *zfinal.Context) !void {
 git clone https://github.com/chy3xyz/zfinal.git
 cd zfinal
 zig build                  # Build framework + all examples
-zig build test             # Baseline: all tests green (16 skipped without live env)
+zig build test             # Baseline: all tests green (18 skipped without live env)
 zig build test-zf          # Codegen regression tests
 ```
 
@@ -112,7 +112,7 @@ Avoids Zig package-manager fragility on git smart-HTTP / HTTPS-via-proxy
 ([#10](https://github.com/chy3xyz/zfinal/issues/10), zig#19878):
 
 ```bash
-zig fetch --save https://github.com/chy3xyz/zfinal/releases/download/v0.28.12/zfinal-v0.28.12.tar.gz
+zig fetch --save https://github.com/chy3xyz/zfinal/releases/download/v0.28.14/zfinal-v0.28.14.tar.gz
 ```
 
 In your `build.zig.zon`:
@@ -120,7 +120,7 @@ In your `build.zig.zon`:
 ```zon
 .dependencies = .{
     .zfinal = .{
-        .url = "https://github.com/chy3xyz/zfinal/releases/download/v0.28.12/zfinal-v0.28.12.tar.gz",
+        .url = "https://github.com/chy3xyz/zfinal/releases/download/v0.28.14/zfinal-v0.28.14.tar.gz",
         .hash = "...",  // auto-filled by `zig fetch`
     },
 },
@@ -214,7 +214,7 @@ pub fn isUsernameTaken(db: *zfinal.DB, username: []const u8) !bool {
 
 ```bash
 zf check           # AI boundary audit
-zig build test     # baseline: all tests green (16 skipped without live env)
+zig build test     # baseline: all tests green (18 skipped without live env)
 ```
 
 ### Step 5 — Run

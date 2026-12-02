@@ -1,8 +1,8 @@
 # ZFinal 最佳实践总索
 
-> **版本**：v0.28.12 · Zig 工具链 `0.17.1`（仓库根 `.zig-version`）· 修订 **2026-12-01**  
+> **版本**：v0.28.14 · Zig 工具链 `0.17.1`（仓库根 `.zig-version`）· 修订 **2026-12-02**  
 > **受众**：应用开发者、框架贡献者、AI agent  
-> **验证基线**：`zig build gate`（或 `zig build test` → **all green**（16 skipped））· `zig build test-zf`
+> **验证基线**：`zig build gate`（或 `zig build test` → **all green**（18 skipped without live env））· `zig build test-zf`
 
 本文是**最佳实践文档的入口**：按任务选文档，按版本看能力何时可用。细节仍在各专题文中。
 
@@ -38,8 +38,10 @@
 
 | 时段 | 版本 | 写应用时默认采用 |
 |------|------|------------------|
+| 2026-12-02 | **0.28.14** | 文档对齐：#25017 已在 0.17.1 修好（默认仍 force-close，等 KA soak）；基线 skip **18**；`doc/zent.md` 暴露 zent **Modify/Scan/GroupBy+Aggregate**；zent-shop 报告端点；扩充 `benchmark/run_ka_soak.sh` |
+| 2026-12-02 | **0.28.13** | zent **v0.97.6**；release 源码包 `zfinal-vX.Y.Z.tar.gz`（[#10](https://github.com/chy3xyz/zfinal/issues/10)） |
+| 2026-12-01 | **0.28.12** | Zig **0.17.1** 钉版：`.zig-version` / `minimum_zig_version` / zf 模板 / 示例 `build.zig.zon` → `0.17.1`；Expect 100-continue / LoggingInterceptor / KA soak 雏形 |
 | 2026-10-05 | **0.28.2** | 安全+并发修复：PocketBase 示例全量参数化 + 服务端管理员会话；WS 握手远程 panic、弱随机（std.Io.random）、AI 类型混淆、MySQL 截断、多处资源泄漏、生产 JWT fail-closed；WS 连接引用计数+写锁、MQTT-TLS 悬垂、Redis/Kafka 加锁、停机取消点、slowloris deadline |
-| 2026-12-01 | **0.28.12** | Zig **0.17.1** 钉版：`.zig-version` / `minimum_zig_version` / zf 模板 / 示例 `build.zig.zon` → `0.17.1`（bug-fix only；`zig build` + `zig build test` 绿） |
 | 2026-10-04 | **0.28.1** | Zig **0.17.0 stable** 适配：工具链钉版 `0.17.0-dev.2151` → 发布版 `0.17.0`（`.zig-version`）；修复 `benchmark/sockread_io.zig`（std 0.17.0 的 `Stream.read` 无法编译，改用 `readWithControl`）；生成 Dockerfile 模板与 zfsaas 最低 Zig 同步为 `0.17.0` |
 | 2026-09-14 | **0.27.0** | **破坏性**：`DB.affectedRows` → `!i64`（加 `try`）；`SessionStore.getSession` → 调用方持有的 `Snapshot`（不再返回 `*Session`，修 UAF）；`createSession` 返回调用方所有的 id；新增 `Template`/`TemplateManager`/`RenderEngine` 导出与 `\|escape` 过滤器；`HttpClient.timeout_ms` 生效；`Logger`/`KafkaConsumer` 并发修复；路由 param cache O(1)；CI 增 ReleaseSafe job、Actions 钉 SHA、`release.yml` 发布 GitHub Release |
 | 2026-09-13 | **0.26.1** | Zig `0.17.0-dev.1970` 兼容：`io.operate(.net_write)` 取代被移除的 `VTable.netWrite`；RS256 `verify` 改为指针签名；`@hasDecl` 变为可见性感知（`renderPage` 的 item `deinit` 必须 `pub`，否则静默泄漏）；`.zig-version` 前移到 1970 |
@@ -61,7 +63,7 @@
 
 | 项 | 实践 |
 |----|------|
-| 应用侧 keep-alive | 生产 **保持** `force_connection_close=true`；客户端复用放反代（[reverse_proxy.md](reverse_proxy.md) §9；zig#25017） |
+| 应用侧 keep-alive | 生产 **保持** `force_connection_close=true`；客户端复用放反代（[reverse_proxy.md](reverse_proxy.md) §9；#25017 已在 0.17.1 修好，翻转仍等 soak） |
 | zapi `{code,msg,data}` | **应用层**成败统一；框架默认不翻（[api_envelope.md](api_envelope.md)） |
 | Zig 0.17 stable | 已钉发布版 `0.17.1`（仓库根 `.zig-version`，CI/Docker 同源）；升级工具链时同步该文件 |
 

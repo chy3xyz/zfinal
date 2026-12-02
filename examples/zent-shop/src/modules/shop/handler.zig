@@ -740,6 +740,17 @@ fn bearerUserId(ctx: *zfinal.Context) !?i64 {
     return std.fmt.parseInt(i64, claims.sub, 10) catch null;
 }
 
+/// GET /api/v1/products/by_seller — GroupBy+Aggregate+ScanStrict report (zent ≥0.97.5).
+pub fn productsBySeller(ctx: *zfinal.Context) !void {
+    const svc = try svcOrErr(ctx);
+    var rows = svc.countProductsBySeller() catch |err| {
+        try ctx.renderJson(.{ .ok = false, .error_msg = @errorName(err) });
+        return;
+    };
+    defer svc.freeSellerCounts(&rows);
+    try ctx.renderJson(.{ .ok = true, .sellers = rows.items });
+}
+
 /// POST /api/v1/auth/login?handle= → JWT token (demo auth; sub = user_id).
 pub fn login(ctx: *zfinal.Context) !void {
     const svc = try svcOrErr(ctx);

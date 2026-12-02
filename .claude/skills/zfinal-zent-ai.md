@@ -87,8 +87,23 @@ by hand in `persistence.zig` custom queries + `service.zig` business rules
 zones. Every entity also gets generated `update`/`delete` (PUT/DELETE routes).
 JSON equivalent: see `examples/zent-shop/schema.json`.
 
+## Reports (zent ≥0.97.5) — prefer over raw SQL
+
+In `persistence.zig` custom-query zones, for seller/tenant rollups use:
+
+```zig
+_ = try q.GroupBy(&.{"seller_id"});
+_ = try q.Aggregate(&.{zent.codegen.AggExpr.count("count")});
+var rows = try q.ScanStrict(Row); // field names = SELECT aliases
+defer zent.codegen.deinitScanRows(Row, &rows);
+```
+
+Also available: `Query.Modify` + `Scan`/`ScanOne`/`ScanInt`, `Update.Modify` /
+`setExpr`. Do **not** mix with `paged` after `Modify`, or call `All` after
+`Aggregate`. See `doc/zent.md` §8 and `examples/zent-shop` `GET /api/v1/products/by_seller`.
+
 ## References
 
-- `doc/zent.md` — positioning + anti-patterns
-- `examples/zent-shop/` — full HTTP + zent demo
+- `doc/zent.md` — positioning + anti-patterns + Modify/Scan
+- `examples/zent-shop/` — full HTTP + zent demo (incl. Aggregate report)
 - `.claude/skills/zfinal-ai-playbook.md` — SQL stack sibling

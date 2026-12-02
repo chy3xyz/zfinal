@@ -93,16 +93,19 @@ zig build test             # 146 total, 144 pass, 2 skip, 0 failed, 0 leaks
 zig build test --summary all  # 完整输出
 ```
 
-### Zig 0.17-dev 测试 runner 规避
+### Zig 0.17 测试 runner 规避
 
-当前 pinned 版本 `0.17.0-dev.1422+e863bf3be`（CI）的 server-mode test runner 可能通过 `--listen=-` 与 build server 通信并触发 `EndOfStream` panic。`build.zig` 已改为直接运行编译好的测试二进制：
+当前钉版 **0.17.1**（`.zig-version`）。历史上 server-mode runner 可能
+`EndOfStream`；`build.zig` 仍直接跑编译好的测试二进制（翻转 `addRunArtifact`
+前先在钉版上 spike）：
 
 ```zig
 const run_lib_unit_tests = b.addRunFile(lib_unit_tests.getEmittedBin());
 run_lib_unit_tests.expectExitCode(0);
 ```
 
-如果输出末尾出现 `failed command:` 但前面已打印 `144 passed; 2 skipped; 0 failed.`，以 exit code 为准（应为 0），该行只是 build system 的 cosmetic 输出。
+无 live env 基线：**all green / 18 skipped**。若末尾有 `failed command:` 但摘要
+已绿，以 exit code 为准（0 = 通过，cosmetic）。
 
 ## 8. 项目状态
 
@@ -111,7 +114,7 @@ run_lib_unit_tests.expectExitCode(0);
 | 质量 | A- | 80+ ZBP 修复, 0 leaks |
 | 安全 | B+→A- | 路径穿越/密码/SQLi/CSRF 已加固 |
 | 性能 | A- | Fiber I/O, O(1) 路由, 预分配 |
-| 测试 | 144/146 | 2 skip (跨平台/需要外部服务) |
+| 测试 | all green / 18 skipped | live env（NATS/PG/MySQL/OAuth2…）未设时跳过 |
 | Zig 版本 | 0.17.1 | 已完全迁移 |
 
 ## 9. 已知问题

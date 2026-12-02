@@ -42,4 +42,5 @@ pub fn register(app: anytype) !void {
     try app.get("/api/v1/recommend", handler.recommend);
     try app.post("/api/v1/auth/login", handler.login);
     try app.get("/api/v1/orders/mine", handler.listMyOrders);
+    try app.get("/api/v1/products/by_seller", handler.productsBySeller);
 }

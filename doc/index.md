@@ -16,7 +16,7 @@ can invoke generators in-process. Current release: **v0.28.13**. Zig 0.17 qualit
 | `zf routes` + `actions.zig` | One routing source of truth (v0.20.9+) |
 | `zfinal.ZfTool` | In-process generator, no shell required |
 | `zf check` / `--heal` / `--prod` | Boundary + HttpError + production contract + L3 heuristics |
-| `zig build test` | **all green** (16 skipped without live env; live env adds more) |
+| `zig build test` | **all green** (18 skipped without live env; live env adds more) |
 
 ## The 5-minute AI speedrun
 

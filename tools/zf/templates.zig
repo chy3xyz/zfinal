@@ -59,7 +59,7 @@ pub const build_zig_zon =
     \\    .minimum_zig_version = "0.17.1",
     \\    .dependencies = .{{
     \\        .zfinal = .{{
-    \\            .url = "https://github.com/chy3xyz/zfinal/releases/download/v0.28.12/zfinal-v0.28.12.tar.gz",
+    \\            .url = "https://github.com/chy3xyz/zfinal/releases/download/v0.28.14/zfinal-v0.28.14.tar.gz",
     \\            .hash = "...", // run `zig fetch <url>` to fill the actual hash
     \\        }},
     \\    }},

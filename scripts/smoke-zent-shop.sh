@@ -46,5 +46,6 @@ check "follow ok" '{"ok":true,"id":1}' "$(curl -s --max-time 5 -X POST "$B/api/v
 check "composite unique dedup" 'Duplicate' "$(curl -s --max-time 5 -X POST "$B/api/v1/follows?follower_id=1&followee_id=2")"
 check "data_scope own order" '"buyer_id":1' "$(curl -s --max-time 5 -H "Authorization: Bearer $TOKEN" "$B/api/v1/orders/mine")"
 check "mine rejects missing token" 'Unauthorized' "$(curl -s --max-time 5 "$B/api/v1/orders/mine")"
+check "aggregate by seller" '"seller_id":1' "$(curl -s --max-time 5 "$B/api/v1/products/by_seller")"
 
-echo "== smoke: ${pass}/13 passed =="
+echo "== smoke: ${pass}/14 passed =="

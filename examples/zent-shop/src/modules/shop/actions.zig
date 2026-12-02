@@ -47,5 +47,6 @@ pub const actions = .{
     .{ .name = "recommend", .method = .GET, .action_key = "/api/v1/recommend", .handler = handler.recommend },
     .{ .name = "login", .method = .POST, .action_key = "/api/v1/auth/login", .handler = handler.login },
     .{ .name = "listMyOrders", .method = .GET, .action_key = "/api/v1/orders/mine", .handler = handler.listMyOrders },
+    .{ .name = "productsBySeller", .method = .GET, .action_key = "/api/v1/products/by_seller", .handler = handler.productsBySeller },
     // ── end ai-edit-zone ──────────────────────────────────────────
 };

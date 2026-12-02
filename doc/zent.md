@@ -172,7 +172,39 @@ zig build run-zent-shop
 
 ---
 
-## 8. 检查清单
+## 8. 报告 / DTO 路径（zent ≥0.97.5：`Modify` / `Scan` / `GroupBy`+`Aggregate`）
+
+依赖已钉 **v0.97.6**。生成 CRUD 仍走 `All`/`First`；**报告页 / 投影 DTO** 用这套表面，
+不要手写 raw SQL 拼聚合（除非跨栈报表模块）。
+
+| API | 用途 |
+|-----|------|
+| `Query().Modify(ctx, fn)` | 组装完 Selector 后改写 SELECT/WHERE（ent `Modify`）；表内 callback 默认**不**自动套 soft-delete/privacy（可用 `zent.scope.appendToSelector`） |
+| `Scan` / `ScanStrict` / `ScanOne*` / `ScanIn*` | 扫进 **DTO struct**（不物化 `joinEdge` / `WithEdge`）；owned 字符串用 `zent.codegen.deinitScanRows(Row, &rows)` |
+| `GroupBy` + `Aggregate` + `Scan*` | 同表多聚合报告；`AggExpr.count/sum/avg/min/max`；无 `Aggregate` 时 `joinEdge`+`GroupBy` → `error.JoinWithGroupBy` |
+| `Update.Modify` / `setExpr` | 多表 UPDATE / 表达式 SET |
+
+```zig
+// persistence.zig ai-edit-zone — 每卖家商品数（zent-shop 亦有 HTTP 示例）
+const SellerCount = struct { seller_id: i64, count: i64 = 0 };
+
+pub fn countProductsBySeller(self: *@This()) !std.array_list.Managed(SellerCount) {
+    var q = self.client.product.Query();
+    defer q.deinit();
+    _ = try q.GroupBy(&.{"seller_id"});
+    _ = try q.Aggregate(&.{zent.codegen.AggExpr.count("count")});
+    return try q.ScanStrict(SellerCount); // 字段名 = SELECT 别名
+}
+// 调用方：defer zent.codegen.deinitScanRows(SellerCount, &rows);
+```
+
+硬规则：`paged` **拒绝**已注册的 `Modify`（`PagedIncompatibleWithModify`）；
+`Aggregate` 后禁止 `All`/`First`/`Count`…（`AggregateRequiresScan`）。细节见上游
+zent CHANGELOG / `BEST_PRACTICES` §5e。
+
+---
+
+## 9. 检查清单
 
 - [ ] 已明确本应用/本模块的**主力**是 `DB` 还是 `zent`
 - [ ] 使用 `zfinal.zent`（或确认 `-Denable-zent=true`）
@@ -182,7 +214,7 @@ zig build run-zent-shop
 
 ---
 
-## 9. 与 AI / `zf` 的关系
+## 10. 与 AI / `zf` 的关系
 
 | 流程 | 工具 |
 |------|------|
@@ -225,7 +257,7 @@ Agent：电商/社交优先 **`zf crud:zent`**，不要默认拆成一堆裸 JOI
 
 ---
 
-## 10. 生产成熟度 / 事务边界 / SLA
+## 11. 生产成熟度 / 事务边界 / SLA
 
 | 级别 | 何时可用 |
 |------|----------|

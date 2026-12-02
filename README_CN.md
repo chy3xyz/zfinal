@@ -86,7 +86,7 @@ fn index(ctx: *zfinal.Context) !void {
 git clone https://github.com/chy3xyz/zfinal.git
 cd zfinal
 zig build                  # 构建框架 + 所有示例
-zig build test             # 基线：全部通过（未配置 live env 时 16 skipped）
+zig build test             # 基线：全部通过（未配置 live env 时 18 skipped）
 zig build test-zf          # codegen 回归（zig build test-zf）
 ```
 
@@ -106,7 +106,7 @@ zig build run-htmx               # HTMX 交互应用
 git smart-HTTP / 代理下的 Zig 包管理器问题（[#10](https://github.com/chy3xyz/zfinal/issues/10)）：
 
 ```bash
-zig fetch --save https://github.com/chy3xyz/zfinal/releases/download/v0.28.12/zfinal-v0.28.12.tar.gz
+zig fetch --save https://github.com/chy3xyz/zfinal/releases/download/v0.28.14/zfinal-v0.28.14.tar.gz
 ```
 
 在 `build.zig.zon`：
@@ -114,7 +114,7 @@ zig fetch --save https://github.com/chy3xyz/zfinal/releases/download/v0.28.12/zf
 ```zon
 .dependencies = .{
     .zfinal = .{
-        .url = "https://github.com/chy3xyz/zfinal/releases/download/v0.28.12/zfinal-v0.28.12.tar.gz",
+        .url = "https://github.com/chy3xyz/zfinal/releases/download/v0.28.14/zfinal-v0.28.14.tar.gz",
         .hash = "...",  // `zig fetch` 自动填
     },
 },
@@ -206,7 +206,7 @@ pub fn isUsernameTaken(db: *zfinal.DB, username: []const u8) !bool {
 
 ```bash
 zf check           # AI 边界审计
-zig build test     # 全部通过（16 skipped）
+zig build test     # 全部通过（18 skipped）
 ```
 
 ### 第 5 步 — 跑
