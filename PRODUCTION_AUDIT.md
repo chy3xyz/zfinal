@@ -1,10 +1,10 @@
 # ZFinal Framework — Production Readiness Audit
 
-**Date:** 2026-08-02 (CHANGELOG / package **0.20.15**; L3/messaging + AI tools JSON fix) · toolchain refresh **2026-10-04**  
+**Date:** **2026-12-03** (package **v0.28.16**) · historical baseline 2026-08-02  
 **Zig:** `0.17.1` (released; single-sourced in repo-root `.zig-version`, mirrored by `minimum_zig_version` in `build.zig.zon`)  
 **Status:** **Production-ready under the deployment contract below.**  
 **Headline score (contractual):** **9.8 / 10**  
-**Absolute score (Zig 0.17 + keep-alive default-off):** **~9.2 / 10**
+**Absolute score (direct KA / no-proxy ceiling):** **~9.3 / 10**
 
 > **9.8** assumes pinned Zig, reverse-proxy TLS/timeouts, JWT + CSRF + rate-limit
 > + security headers + request ID as in `examples/production`, CI live PG/MySQL,
@@ -13,23 +13,25 @@
 > default (ziglang/zig#25017 assert is **gone in Zig 0.17.1**; residual gate is soak +
 > docs flip — [`doc/reverse_proxy.md`](doc/reverse_proxy.md) §9).
 >
-> **2026-12 refresh:** toolchain **0.17.1**; default remains `force_connection_close=true`
-> until `benchmark/run_ka_soak.sh` + CI soak land. Earlier 2026-08 notes (Outbox live,
-> messaging-live, OAuth2) still apply.
+> **2026-12-03 refresh (v0.28.16):** toolchain **0.17.1**; zent **0.97.6**;
+> `addRunArtifact` test runners; Release publish resilient to macOS runner starvation
+> (linux + `zfinal-vX.Y.Z.tar.gz` still ship — [#10](https://github.com/chy3xyz/zfinal/issues/10));
+> default remains `force_connection_close=true`. Idle BASELINE still deferred when
+> host loadavg is high. No open GitHub issues at audit time.
 
-## Scorecard (evidence-based, 2026-08-02)
+## Scorecard (evidence-based, 2026-12-03 / v0.28.16)
 
 | Dimension | Score | Evidence |
 |-----------|-------|----------|
-| Correctness / reliability | **9.8 / 10** | **`read_timeout_ms` via `operateTimeout(net_read)`** + idle watchdog; **`write_timeout_ms` wall-clock**; body drain; keep-alive opt-in; **#25017 regression tests** |
-| Security | **9.9 / 10** | JWT HS256 + **RS256 sign/verify** + nbf/iss/aud + rotation; CORS; security headers + request ID; CSRF/rate-limit; `zf check --prod --root` |
-| Observability | **9.9 / 10** | Auto Metrics + latency histogram + **6 route classes** (health/metrics/api/admin/static/other) + `routeTemplate`; `/metrics` |
-| Ops / deployability | **9.8 / 10** | CI + drivers + live PG/MySQL + production + **`zf check --prod`** + [`doc/reverse_proxy.md`](doc/reverse_proxy.md) + [`benchmark/BASELINE.md`](benchmark/BASELINE.md) |
-| Docs / AI tooling | **9.9 / 10** | zone merge; ports-l2/**ports-l3**; reverse-proxy KA; deeper `zf openapi`; **[best_practices.md](doc/best_practices.md)** hub + envelope ADR-013 |
-| Optional (PG/MySQL/zent/messaging) | **9.7 / 10** | RobustMQ + NATS live consume soak (`messaging-live`); DbOutbox live PG/MySQL; MQTT TLS; Redis |
-| WebSocket / OAuth2 / P2P / AI (2026-08) | **~9.1–9.5** | `DbOutbox.drainOnce`+方言+live; WS `tickIdle`; OAuth2 mock/`OAUTH2_LIVE`; P2P HMAC; Quota/AI audit |
-| **Overall (contractual)** | **9.8 / 10** | Internet-facing BFF behind proxy: ready |
-| Absolute (toolchain) | **~9.2 / 10** | Zig **0.17.1** pinned; keep-alive still default-forced pending soak |
+| Correctness / reliability | **9.8 / 10** | Absolute read/idle/header deadlines; bounded body drain; close-mode skips conn registry; Expect 100-continue; `#25017` gone on 0.17.1; `keepalive_safety` tests |
+| Security | **9.9 / 10** | JWT HS256 + RS256 + nbf/iss/aud + rotation; CORS allowlist; security headers + request ID; CSRF/rate-limit; `zf check --prod` |
+| Observability | **9.9 / 10** | Metrics + latency histogram + 6 route classes + `routeTemplate`; `/health` `/metrics` |
+| Ops / deployability | **9.7 / 10** | `zig build gate` / `zf release-check`; live PG/MySQL + messaging CI; reverse-proxy contract; **−0.1** until Release workflow proves soft-fail path under runner starvation (manual backfill worked for v0.28.15) |
+| Docs / AI tooling | **9.9 / 10** | best_practices hub; zent Modify/Scan docs; zone merge; OpenAPI; `zf` `--json` manifests |
+| Optional (PG/MySQL/zent/messaging) | **9.7 / 10** | zent 0.97.6 Aggregate/Scan; NATS/RobustMQ live soak; DbOutbox dialects; MQTT TLS; Redis |
+| WebSocket / OAuth2 / P2P / AI | **~9.2–9.5** | WS refcount + `tickIdle`; OAuth2 mock/`OAUTH2_LIVE`; P2P HMAC; `zfinal.ai` runtime |
+| **Overall (contractual)** | **9.8 / 10** | Internet-facing BFF **behind proxy**: ready |
+| Absolute (no-proxy / KA default) | **~9.3 / 10** | Zig stable pin; KA still default-forced; idle perf numbers not re-baselined |
 
 ## Deployment contract (required for 9.8 / 10)
 
@@ -58,8 +60,10 @@
 
 | Gap | Severity | Status |
 |-----|----------|--------|
+| Keep-alive still default-forced | P1 | #25017 fixed in 0.17.1; force-close + proxy KA + drain + CI regression; soak harness exists but not yet promoted (`benchmark/run_ka_soak.sh` + [`doc/reverse_proxy.md`](doc/reverse_proxy.md) §9) |
+| Idle HTTP BASELINE stale | P2 | Official close/KA RPS need loadavg≪ busy host; dirty rows in [`benchmark/BASELINE.md`](benchmark/BASELINE.md) are illustrative only |
 | Zig toolchain drift | P2 | Pin `.zig-version` **0.17.1** + CI |
-| Keep-alive still default-forced | P1 | #25017 fixed in 0.17.1; force-close + proxy KA + drain + CI regression remain until soak (`benchmark/run_ka_soak.sh`) + flip checklist [`doc/reverse_proxy.md`](doc/reverse_proxy.md) §9 |
+| Release macOS runner starvation | P2 | Mitigated in **v0.28.16** (`release.yml` soft-fail); watch next tag for automated publish without manual asset upload |
 
 ## Gaps closed (2026-08)
 
