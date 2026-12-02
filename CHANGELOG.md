@@ -2,6 +2,14 @@
 
 <!-- New changes land here; on release, move them under a new `## [x.y.z]` section. -->
 
+## [0.28.16] - 2026-12-03
+
+### Fixed — Release publish no longer blocked by macOS runner starvation
+
+- **`release.yml`**: `release-macos` runs in parallel with the gate, `continue-on-error: true`; `publish` uses `if: always() && needs.release-gate.result == 'success'` and ships **linux + source tarball** even when the macOS artifact is missing (SHA256SUMS lists what exists).
+- **`ci.yml`**: `test-macos` also `continue-on-error: true` so queue cancels do not fail the merge-facing CI conclusion (Ubuntu quality-gate remains the gatekeeper).
+- Manually published missing **v0.28.15** GitHub Release assets after the tag workflow’s macOS job cancelled with 0 steps.
+
 ## [0.28.15] - 2026-12-02
 
 ### Changed — test runner uses `addRunArtifact` on Zig 0.17.1

@@ -4,6 +4,16 @@ Chronological record of every significant change. Append-only. Newest first.
 
 ---
 
+## 2026-12-03 — v0.28.16 resilient Release publish
+
+**Session**: 再评估 + 继续完善
+**Eval**: v0.28.15 GitHub Release missing (macOS job cancelled 0 steps → publish skipped); same pattern on v0.28.14 workflow; CI macOS cancels; idle BASELINE still blocked (load~8); KA default flip still soak-gated; no open issues.
+**Changes**:
+1. `release.yml`: parallel macOS, `continue-on-error`, publish if gate OK even without macOS artifact.
+2. `ci.yml`: `test-macos` `continue-on-error`.
+3. Manually published v0.28.15 assets (linux + macOS zf + source tarball + SHA256SUMS).
+**Next**: idle rebench when loadavg 1m &lt; 5; promote KA soak; watch next tag’s Release for soft-fail path.
+
 ## 2026-12-02 — v0.28.15 addRunArtifact + fingerprints
 
 **Session**: 继续完善 after v0.28.14

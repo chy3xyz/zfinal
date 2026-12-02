@@ -41,10 +41,12 @@ jobs:
         name: zf-linux-x86_64
         path: zig-out/bin/zf
 
+  # Parallel with the gate so a macOS runner is claimed earlier. Soft-fail so
+  # queue starvation (cancelled, 0 steps) does not block Linux + source publish.
   release-macos:
     name: Build zf (macOS)
-    needs: release-gate
     runs-on: macos-latest
+    continue-on-error: true
     steps:
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -72,6 +74,8 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [release-gate, release-macos]
+    # Gate must pass; macOS may be cancelled/failed (continue-on-error).
+    if: always() && needs.release-gate.result == 'success'
     runs-on: ubuntu-latest
     # Only this job may create the release; every other job stays read-only.
     permissions:
@@ -88,9 +92,21 @@ jobs:
       run: |
         set -euo pipefail
         mkdir -p release
-        cp dist/zf-linux-x86_64/zf  release/zf-linux-x86_64
-        cp dist/zf-macos-aarch64/zf release/zf-macos-aarch64
-        chmod +x release/zf-*
+        if [ ! -f dist/zf-linux-x86_64/zf ]; then
+          echo "missing required dist/zf-linux-x86_64/zf" >&2
+          ls -laR dist || true
+          exit 1
+        fi
+        cp dist/zf-linux-x86_64/zf release/zf-linux-x86_64
+        chmod +x release/zf-linux-x86_64
+        assets_for_sum=(zf-linux-x86_64)
+        if [ -f dist/zf-macos-aarch64/zf ]; then
+          cp dist/zf-macos-aarch64/zf release/zf-macos-aarch64
+          chmod +x release/zf-macos-aarch64
+          assets_for_sum+=(zf-macos-aarch64)
+        else
+          echo "WARN: macOS zf artifact missing — publishing linux + source only" >&2
+        fi
         # Source tree for `zig fetch` over plain HTTPS (closes #10). Prefix matches
         # GitHub's auto tag archive (`zfinal-0.28.x/`) so the package hash equals
         # the git+https pin. Asset name must end in `.tar.gz` (Zig Content-Disposition).
@@ -98,7 +114,8 @@ jobs:
         bare="${tag#v}"
         git archive --format=tar.gz --prefix="zfinal-${bare}/" \
           -o "release/zfinal-${tag}.tar.gz" HEAD
-        (cd release && sha256sum zf-linux-x86_64 zf-macos-aarch64 "zfinal-${tag}.tar.gz" > SHA256SUMS && cat SHA256SUMS)
+        assets_for_sum+=("zfinal-${tag}.tar.gz")
+        (cd release && sha256sum "${assets_for_sum[@]}" > SHA256SUMS && cat SHA256SUMS)
 
     - name: Extract release notes from CHANGELOG
       run: |
@@ -122,10 +139,12 @@ jobs:
         tag="$GITHUB_REF_NAME"
         assets=(
           release/zf-linux-x86_64
-          release/zf-macos-aarch64
           "release/zfinal-${tag}.tar.gz"
           release/SHA256SUMS
         )
+        if [ -f release/zf-macos-aarch64 ]; then
+          assets+=(release/zf-macos-aarch64)
+        fi
         if gh release view "$tag" >/dev/null 2>&1; then
           gh release upload "$tag" "${assets[@]}" --clobber
           gh release edit "$tag" --notes-file release/RELEASE_NOTES.md

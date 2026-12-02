@@ -106,7 +106,7 @@ zig build run-htmx               # HTMX 交互应用
 git smart-HTTP / 代理下的 Zig 包管理器问题（[#10](https://github.com/chy3xyz/zfinal/issues/10)）：
 
 ```bash
-zig fetch --save https://github.com/chy3xyz/zfinal/releases/download/v0.28.15/zfinal-v0.28.15.tar.gz
+zig fetch --save https://github.com/chy3xyz/zfinal/releases/download/v0.28.16/zfinal-v0.28.16.tar.gz
 ```
 
 在 `build.zig.zon`：
@@ -114,7 +114,7 @@ zig fetch --save https://github.com/chy3xyz/zfinal/releases/download/v0.28.15/zf
 ```zon
 .dependencies = .{
     .zfinal = .{
-        .url = "https://github.com/chy3xyz/zfinal/releases/download/v0.28.15/zfinal-v0.28.15.tar.gz",
+        .url = "https://github.com/chy3xyz/zfinal/releases/download/v0.28.16/zfinal-v0.28.16.tar.gz",
         .hash = "...",  // `zig fetch` 自动填
     },
 },

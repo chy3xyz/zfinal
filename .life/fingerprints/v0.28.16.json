@@ -1,0 +1,19 @@
+{
+  "version": "v0.28.16",
+  "fingerprint": "v0.28.16",
+  "timestamp": "2026-12-03T00:55:00Z",
+  "git_sha": "e5d355c",
+  "metrics": {
+    "tests_pass": 460,
+    "tests_skip": 18,
+    "tests_fail": 0,
+    "zent": "0.97.6",
+    "zig": "0.17.1"
+  },
+  "changes": [
+    "release.yml: publish linux+source even when macOS runner cancelled",
+    "ci.yml: test-macos continue-on-error",
+    "Manual v0.28.15 Release assets (source sha256 d652a4dc\u2026)"
+  ],
+  "decisions": []
+}

@@ -40,6 +40,9 @@ jobs:
   test-macos:
     name: Test on macOS
     runs-on: macos-latest
+    # Soft-fail: macOS runners frequently cancel with 0 steps (queue starvation).
+    # Ubuntu quality-gate remains the merge gatekeeper.
+    continue-on-error: true
     steps:
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
     - name: Read pinned Zig version
