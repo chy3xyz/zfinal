@@ -2,7 +2,7 @@
   "version": "v0.28.16",
   "fingerprint": "v0.28.16",
   "timestamp": "2026-12-03T00:55:00Z",
-  "git_sha": "e5d355c",
+  "git_sha": "5717d6e",
   "metrics": {
     "tests_pass": 460,
     "tests_skip": 18,
