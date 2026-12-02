@@ -175,13 +175,11 @@ pub fn build(b: *std.Build) void {
     zfinal_mod.addImport("build_options", log_opts.createModule());
 
     // Tests (unit)
-    // NOTE: Historically Zig 0.17-dev server-mode test runner hit EndOfStream;
-    // keep addRunFile until a green addRunArtifact spike on the pinned 0.17.1.
+    // Zig 0.17.1: addRunArtifact green (spike 2026-12-02); keep cosmetic failed-command note.
     const lib_unit_tests = b.addTest(.{
         .root_module = zfinal_mod,
     });
-    const run_lib_unit_tests = b.addRunFile(lib_unit_tests.getEmittedBin());
-    run_lib_unit_tests.expectExitCode(0);
+    const run_lib_unit_tests = b.addRunArtifact(lib_unit_tests);
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_lib_unit_tests.step);
 
@@ -543,8 +541,7 @@ pub fn build(b: *std.Build) void {
         zf_test_mod.linkSystemLibrary("sqlite3", .{});
         zf_test_mod.addImport("c_sqlite3", sqlite3_c_mod);
         const zf_tests = b.addTest(.{ .root_module = zf_test_mod });
-        const run_zf_tests = b.addRunFile(zf_tests.getEmittedBin());
-        run_zf_tests.expectExitCode(0);
+        const run_zf_tests = b.addRunArtifact(zf_tests);
 
         const routes_test_mod = b.createModule(.{
             .root_source_file = b.path("tools/zf/cmd_routes.zig"),
@@ -552,8 +549,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
         const routes_tests = b.addTest(.{ .root_module = routes_test_mod });
-        const run_routes_tests = b.addRunFile(routes_tests.getEmittedBin());
-        run_routes_tests.expectExitCode(0);
+        const run_routes_tests = b.addRunArtifact(routes_tests);
 
         const catalog_test_mod = b.createModule(.{
             .root_source_file = b.path("tools/zf/cmd_catalog.zig"),
@@ -561,8 +557,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
         const catalog_tests = b.addTest(.{ .root_module = catalog_test_mod });
-        const run_catalog_tests = b.addRunFile(catalog_tests.getEmittedBin());
-        run_catalog_tests.expectExitCode(0);
+        const run_catalog_tests = b.addRunArtifact(catalog_tests);
 
         const market_util_mod = b.createModule(.{
             .root_source_file = b.path("tools/zf/market_util.zig"),
@@ -570,8 +565,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
         const market_util_tests = b.addTest(.{ .root_module = market_util_mod });
-        const run_market_util_tests = b.addRunFile(market_util_tests.getEmittedBin());
-        run_market_util_tests.expectExitCode(0);
+        const run_market_util_tests = b.addRunArtifact(market_util_tests);
 
         const zf_test_step = b.step("test-zf", "Run zf code generator regression tests");
         zf_test_step.dependOn(&run_zf_tests.step);

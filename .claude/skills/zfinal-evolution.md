@@ -95,17 +95,15 @@ zig build test --summary all  # 完整输出
 
 ### Zig 0.17 测试 runner 规避
 
-当前钉版 **0.17.1**（`.zig-version`）。历史上 server-mode runner 可能
-`EndOfStream`；`build.zig` 仍直接跑编译好的测试二进制（翻转 `addRunArtifact`
-前先在钉版上 spike）：
+当前钉版 **0.17.1**（`.zig-version`）。`build.zig` 已用 `addRunArtifact`
+跑 unit/`test-zf`（2026-12-02 spike 绿；无 EndOfStream）：
 
 ```zig
-const run_lib_unit_tests = b.addRunFile(lib_unit_tests.getEmittedBin());
-run_lib_unit_tests.expectExitCode(0);
+const run_lib_unit_tests = b.addRunArtifact(lib_unit_tests);
 ```
 
-无 live env 基线：**all green / 18 skipped**。若末尾有 `failed command:` 但摘要
-已绿，以 exit code 为准（0 = 通过，cosmetic）。
+无 live env 基线：**all green / 18 skipped**。若末尾有 `failed command:` +
+`--listen=-`，以 exit code 为准（0 = 通过，cosmetic）。
 
 ## 8. 项目状态
 

@@ -112,7 +112,7 @@ Avoids Zig package-manager fragility on git smart-HTTP / HTTPS-via-proxy
 ([#10](https://github.com/chy3xyz/zfinal/issues/10), zig#19878):
 
 ```bash
-zig fetch --save https://github.com/chy3xyz/zfinal/releases/download/v0.28.14/zfinal-v0.28.14.tar.gz
+zig fetch --save https://github.com/chy3xyz/zfinal/releases/download/v0.28.15/zfinal-v0.28.15.tar.gz
 ```
 
 In your `build.zig.zon`:
@@ -120,7 +120,7 @@ In your `build.zig.zon`:
 ```zon
 .dependencies = .{
     .zfinal = .{
-        .url = "https://github.com/chy3xyz/zfinal/releases/download/v0.28.14/zfinal-v0.28.14.tar.gz",
+        .url = "https://github.com/chy3xyz/zfinal/releases/download/v0.28.15/zfinal-v0.28.15.tar.gz",
         .hash = "...",  // auto-filled by `zig fetch`
     },
 },

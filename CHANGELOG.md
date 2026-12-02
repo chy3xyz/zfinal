@@ -2,6 +2,13 @@
 
 <!-- New changes land here; on release, move them under a new `## [x.y.z]` section. -->
 
+## [0.28.15] - 2026-12-02
+
+### Changed — test runner uses `addRunArtifact` on Zig 0.17.1
+
+- Spike on pinned **0.17.1**: unit + `test-zf` runners flipped from `addRunFile(getEmittedBin())` → **`addRunArtifact`** (exit 0; no EndOfStream). Cosmetic `failed command:` with `--listen=-` may still appear.
+- `.life` fingerprints for **v0.28.14** / **v0.28.15**; `dna.json` catch-up. Idle BASELINE still deferred when loadavg is high.
+
 ## [0.28.14] - 2026-12-02
 
 ### Docs / examples — post-0.28.13 gap sweep

@@ -1,0 +1,23 @@
+{
+  "version": "v0.28.14",
+  "fingerprint": "v0.28.14",
+  "timestamp": "2026-12-02T14:40:00Z",
+  "git_sha": "e317b55",
+  "source_tarball_sha256": "18024c043d2ed125191608410279fa67436d758077ea3b598a4de3aaa71ec315",
+  "source_tarball_note": "git archive --prefix=zfinal-0.28.14/ at tag v0.28.14 (local); GitHub Release asset may match once publish job lands",
+  "metrics": {
+    "tests_pass": 460,
+    "tests_skip": 18,
+    "tests_fail": 0,
+    "zent": "0.97.6",
+    "zig": "0.17.1"
+  },
+  "changes": [
+    "Docs: #25017 status aligned (fixed in 0.17.1; default still force-close pending soak)",
+    "Docs/skills: baseline skip 16→18; retire dev.1422 EndOfStream wording",
+    "doc/zent.md §8 + zfinal-zent-ai: Modify/Scan/GroupBy+Aggregate",
+    "zent-shop GET /api/v1/products/by_seller + smoke 14/14",
+    "benchmark/run_ka_soak.sh expanded (multi-round ab -k, malformed/chunked/Expect/huge-CL)"
+  ],
+  "decisions": []
+}

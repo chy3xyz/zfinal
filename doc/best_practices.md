@@ -1,6 +1,6 @@
 # ZFinal 最佳实践总索
 
-> **版本**：v0.28.14 · Zig 工具链 `0.17.1`（仓库根 `.zig-version`）· 修订 **2026-12-02**  
+> **版本**：v0.28.15 · Zig 工具链 `0.17.1`（仓库根 `.zig-version`）· 修订 **2026-12-02**  
 > **受众**：应用开发者、框架贡献者、AI agent  
 > **验证基线**：`zig build gate`（或 `zig build test` → **all green**（18 skipped without live env））· `zig build test-zf`
 
@@ -38,6 +38,7 @@
 
 | 时段 | 版本 | 写应用时默认采用 |
 |------|------|------------------|
+| 2026-12-02 | **0.28.15** | `build.zig` 测试 runner：`addRunFile` → **`addRunArtifact`**（0.17.1 spike 绿）；`.life` fingerprints 回填；idle BASELINE 仍延期 |
 | 2026-12-02 | **0.28.14** | 文档对齐：#25017 已在 0.17.1 修好（默认仍 force-close，等 KA soak）；基线 skip **18**；`doc/zent.md` 暴露 zent **Modify/Scan/GroupBy+Aggregate**；zent-shop 报告端点；扩充 `benchmark/run_ka_soak.sh` |
 | 2026-12-02 | **0.28.13** | zent **v0.97.6**；release 源码包 `zfinal-vX.Y.Z.tar.gz`（[#10](https://github.com/chy3xyz/zfinal/issues/10)） |
 | 2026-12-01 | **0.28.12** | Zig **0.17.1** 钉版：`.zig-version` / `minimum_zig_version` / zf 模板 / 示例 `build.zig.zon` → `0.17.1`；Expect 100-continue / LoggingInterceptor / KA soak 雏形 |

@@ -51,7 +51,7 @@ Prefer the productized gate (see `doc/release_and_quality_gates.md`):
 - `zig build test` runs unit tests; expected baseline: all tests green; 18 skipped when the live env vars above are unset.
   (extra skips when `NATS_URL` / `ROBUSTMQ_URL` / `ZF_PG_*` / `ZF_MY_*` / `OAUTH2_LIVE` unset —
   CI `messaging-live` / `drivers-live` enable them.)
-- On Zig 0.17.x the historical server-mode `EndOfStream` workaround remains: `build.zig` runs the compiled test binary via `b.addRunFile(lib_unit_tests.getEmittedBin())` (revisit with `addRunArtifact` only after a green spike on the pinned toolchain).
+- On Zig **0.17.1**, unit/`test-zf` runners use `b.addRunArtifact(...)` (spike 2026-12-02 green). Cosmetic `failed command:` with `--listen=-` may still appear when exit code is 0.
 - If test output ends with `failed command:` but the summary line shows 0 failed and exit code is 0, treat it as a cosmetic build-system message.
 - `SQLite step failed: 19` is expected noise from the intentional constraint-violation test.
 - Generated migration artifacts (`zfinal_migration.zig`, `test_final/zfinal_migration.zig`) are gitignored and may be deleted if they interfere with linting.

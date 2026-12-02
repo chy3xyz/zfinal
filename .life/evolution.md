@@ -4,6 +4,22 @@ Chronological record of every significant change. Append-only. Newest first.
 
 ---
 
+## 2026-12-02 — v0.28.15 addRunArtifact + fingerprints
+
+**Session**: 继续完善 after v0.28.14
+**Changes**:
+1. Spike on Zig **0.17.1**: `addRunArtifact` for unit + `test-zf` runners exits 0 (server-mode `--listen=-`; cosmetic `failed command:` remains). Flipped permanently; no EndOfStream panic.
+2. `.life/fingerprints/v0.28.14.json` + `v0.28.15.json`; `dna.json` → 0.28.15 with local tarball sha256 for 0.28.14.
+3. Idle BASELINE still deferred (session loadavg ~10–27). KA default flip still blocked on soak promotion.
+4. v0.28.14 Release job: gate green, macOS cancelled (no runner/steps) → publish skipped; re-queued.
+**Next**: confirm `zfinal-v0.28.14.tar.gz` on GitHub Release; idle rebench when loadavg 1m &lt; 5; then revisit KA default.
+
+## 2026-12-02 — v0.28.14 docs/KA soak/zent Aggregate
+
+**Session**: 按照建议完善
+**Changes**: #25017 doc align; skip 18; best_practices timeline; zent Modify/Scan docs + shop `/products/by_seller`; expand `run_ka_soak.sh`.
+**Tests**: gate-quick PASSED; smoke 14/14.
+
 ## 2026-12-02 — v0.28.13 zent 0.97.6 + release source tarball (#10)
 
 **Session**: Adapt to zent v0.97.6; fix GitHub issue #10

@@ -29,18 +29,15 @@ Docs: `doc/release_and_quality_gates.md` (ADR-014). Marketplace discover: `zf ma
 
 ## Known Zig 0.17 test-runner note
 
-Pinned toolchain is **0.17.1** (repo-root `.zig-version`). Historically the
-server-mode runner could `EndOfStream`; `build.zig` still runs the compiled
-test binary via `addRunFile` (do not flip to `addRunArtifact` without a green
-spike on the pin):
+Pinned toolchain is **0.17.1** (repo-root `.zig-version`). Unit/`test-zf`
+runners use `addRunArtifact` (spike green on 0.17.1; no EndOfStream):
 
 ```zig
-const run_lib_unit_tests = b.addRunFile(lib_unit_tests.getEmittedBin());
-run_lib_unit_tests.expectExitCode(0);
+const run_lib_unit_tests = b.addRunArtifact(lib_unit_tests);
 ```
 
 Baseline without live env: **all green, 18 skipped**. If you see `failed command:`
-after a green summary, check the exit code — exit 0 means tests passed (cosmetic).
+with `--listen=-` after a green run, check the exit code — exit 0 means passed (cosmetic).
 
 ## Quick Fixes
 

@@ -1,0 +1,20 @@
+{
+  "version": "v0.28.15",
+  "fingerprint": "v0.28.15",
+  "timestamp": "2026-12-02T15:30:00Z",
+  "git_sha": "f2a97dc",
+  "metrics": {
+    "tests_pass": 460,
+    "tests_skip": 18,
+    "tests_fail": 0,
+    "zent": "0.97.6",
+    "zig": "0.17.1"
+  },
+  "changes": [
+    "build.zig: flip unit + zf test runners from addRunFile \u2192 addRunArtifact (0.17.1 spike green; cosmetic failed-command remains)",
+    ".life fingerprints catch-up (v0.28.14 + v0.28.15); dna.json metrics/version",
+    "BASELINE: idle rebench still deferred (loadavg \u226b 5 during session)",
+    "Re-queue Release workflow for v0.28.14 after macOS job cancelled without runner"
+  ],
+  "decisions": []
+}

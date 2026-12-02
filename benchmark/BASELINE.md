@@ -165,3 +165,19 @@ reverse-proxy keep-alive posture in doc/reverse_proxy.md.
   zbench RPS on the same dirty host; zig#25017 assert is gone on 0.17.1.
   Default stays `force_connection_close=true` until soak is promoted (see
   `doc/reverse_proxy.md` §9).
+
+---
+
+## 2026-12-02 — idle rebench **deferred** (v0.28.15)
+
+| Field | Value |
+|-------|--------|
+| Date | 2026-12-02 |
+| Zig | `0.17.1` |
+| loadavg during session | ~9–27 (1m) — **not idle** |
+| Action | No official close/KA numbers recorded this session |
+
+Re-run when `sysctl -n vm.loadavg` 1-minute &lt; ~5; then append a dated section
+with both `force_connection_close=true` and `ZF_FORCE_CONNECTION_CLOSE=0` using
+`zbench` + `benchmark/run_ka_soak.sh`. Until then treat 2026-12-01 dirty rows as
+illustrative only.
