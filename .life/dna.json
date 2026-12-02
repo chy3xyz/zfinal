@@ -2,7 +2,7 @@
   "project": "zfinal",
   "title": "ZFinal Web Framework",
   "description": "Production-hardened Zig web framework inspired by JFinal. Fiber-based async server, ActiveRecord ORM, plugin system, 17 utility kits.",
-  "version": "0.28.12",
+  "version": "0.28.13",
   "birth": "2024-12-03",
   "zig_version": "0.17.1",
   "fingerprint": {

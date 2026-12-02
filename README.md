@@ -8,7 +8,7 @@
 
 [![Zig](https://img.shields.io/badge/Zig-0.17.1-orange.svg)](https://ziglang.org/)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v0.28.12-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v0.28.13-blue.svg)](CHANGELOG.md)
 [![Tests](https://github.com/chy3xyz/zfinal/actions/workflows/ci.yml/badge.svg)](https://github.com/chy3xyz/zfinal/actions/workflows/ci.yml)
 [![Drivers](https://img.shields.io/badge/drivers-SQLite%20%C2%B7%20PostgreSQL%20%C2%B7%20MySQL-blue.svg)]()
 [![Production](https://img.shields.io/badge/production--score-9.8%2F10%20(contractual)%20%C2%B7%20~9.2%20honest-brightgreen.svg)](PRODUCTION_AUDIT.md)
@@ -107,8 +107,12 @@ zig build run-standalone-admin   # Single-binary admin (all HTML @embedFile'd)
 
 ### Add ZFinal to your project
 
+Prefer the **release source asset** (plain HTTPS; same package hash as `git+https`).
+Avoids Zig package-manager fragility on git smart-HTTP / HTTPS-via-proxy
+([#10](https://github.com/chy3xyz/zfinal/issues/10), zig#19878):
+
 ```bash
-zig fetch --save https://github.com/chy3xyz/zfinal/archive/refs/tags/v0.27.0.tar.gz
+zig fetch --save https://github.com/chy3xyz/zfinal/releases/download/v0.28.12/zfinal-v0.28.12.tar.gz
 ```
 
 In your `build.zig.zon`:
@@ -116,11 +120,13 @@ In your `build.zig.zon`:
 ```zon
 .dependencies = .{
     .zfinal = .{
-        .url = "https://github.com/chy3xyz/zfinal/archive/refs/tags/v0.27.0.tar.gz",
+        .url = "https://github.com/chy3xyz/zfinal/releases/download/v0.28.12/zfinal-v0.28.12.tar.gz",
         .hash = "...",  // auto-filled by `zig fetch`
     },
 },
 ```
+
+Fallback (GitHub auto archive / git URL) still works when the release asset is missing.
 
 In your `build.zig`:
 

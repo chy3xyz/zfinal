@@ -762,7 +762,14 @@ pub fn handleUpgrade(allocator: std.mem.Allocator) !void {
     };
 
     var current_tag: []const u8 = "unknown";
-    if (std.mem.indexOf(u8, zon_buf, "refs/tags/")) |tag_start| {
+    // Prefer release-asset URL (`.../releases/download/vX.Y.Z/zfinal-vX.Y.Z.tar.gz`);
+    // fall back to GitHub auto archive (`.../archive/refs/tags/vX.Y.Z.tar.gz`).
+    if (std.mem.indexOf(u8, zon_buf, "releases/download/")) |rel_start| {
+        const t = zon_buf[rel_start + "releases/download/".len ..];
+        if (std.mem.indexOfScalar(u8, t, '/')) |slash| {
+            current_tag = t[0..slash];
+        }
+    } else if (std.mem.indexOf(u8, zon_buf, "refs/tags/")) |tag_start| {
         const t = zon_buf[tag_start + "refs/tags/".len ..];
         if (std.mem.indexOf(u8, t, ".tar.gz")) |tag_end| {
             current_tag = t[0..tag_end];
@@ -775,7 +782,11 @@ pub fn handleUpgrade(allocator: std.mem.Allocator) !void {
         return;
     }
 
-    const url = try std.fmt.allocPrint(allocator, "https://github.com/chy3xyz/zfinal/archive/refs/tags/{s}.tar.gz", .{latest});
+    const url = try std.fmt.allocPrint(
+        allocator,
+        "https://github.com/chy3xyz/zfinal/releases/download/{s}/zfinal-{s}.tar.gz",
+        .{ latest, latest },
+    );
     defer allocator.free(url);
 
     std.debug.print("   Running: zig fetch --save {s}\n", .{url});

@@ -2,6 +2,18 @@
 
 <!-- New changes land here; on release, move them under a new `## [x.y.z]` section. -->
 
+## [0.28.13] - 2026-12-02
+
+### Changed — zent `v0.97.4` → `v0.97.6`
+
+- Root + `examples/zent-shop` pins → **zent v0.97.6** (`a80b44c`). Includes upstream `Modify`/`Scan`/`GroupBy`+`Aggregate` surface and a wide-struct comptime branch-quota fix in `sql/scan.zig`.
+- No zfinal source changes required. Verified: `zig build`, `zig build test` (460 passed / 18 skipped), `gate-quick` (zent-shop smoke 13/13).
+
+### Fixed — release source tarball for `zig fetch` ([#10](https://github.com/chy3xyz/zfinal/issues/10))
+
+- **`release.yml`** now publishes `zfinal-vX.Y.Z.tar.gz` (via `git archive`, prefix `zfinal-X.Y.Z/`) alongside the `zf` binaries so consumers can pin a plain HTTPS URL instead of `git+https` (avoids Zig package-manager git smart-HTTP / proxy failures).
+- README / `zf` scaffold templates prefer the release-asset URL; SHA256SUMS includes the tarball.
+
 ## [0.28.12] - 2026-12-01
 
 ### Changed — Zig 0.17.1 toolchain pin

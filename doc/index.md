@@ -5,7 +5,7 @@
 
 ZFinal is a high-performance Zig web framework **designed for AI-driven development**.
 Generated files mark `// ── ai-edit-zone: …`; `zf` emits JSON manifests; `zfinal.ZfTool`
-can invoke generators in-process. Current release: **v0.28.12**. Zig 0.17 quality review: [zig017_quality_review.md](zig017_quality_review.md) (toolchain `0.17.1` pinned by repo-root `.zig-version`).
+can invoke generators in-process. Current release: **v0.28.13**. Zig 0.17 quality review: [zig017_quality_review.md](zig017_quality_review.md) (toolchain `0.17.1` pinned by repo-root `.zig-version`).
 
 ## Why ZFinal
 

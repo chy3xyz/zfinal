@@ -102,8 +102,11 @@ zig build run-htmx               # HTMX 交互应用
 
 ### 集成到你的项目
 
+优先用 **release 源码资产**（纯 HTTPS；package hash 与 `git+https` 相同），避开
+git smart-HTTP / 代理下的 Zig 包管理器问题（[#10](https://github.com/chy3xyz/zfinal/issues/10)）：
+
 ```bash
-zig fetch --save https://github.com/chy3xyz/zfinal/archive/refs/tags/v0.27.0.tar.gz
+zig fetch --save https://github.com/chy3xyz/zfinal/releases/download/v0.28.12/zfinal-v0.28.12.tar.gz
 ```
 
 在 `build.zig.zon`：
@@ -111,7 +114,7 @@ zig fetch --save https://github.com/chy3xyz/zfinal/archive/refs/tags/v0.27.0.tar
 ```zon
 .dependencies = .{
     .zfinal = .{
-        .url = "https://github.com/chy3xyz/zfinal/archive/refs/tags/v0.27.0.tar.gz",
+        .url = "https://github.com/chy3xyz/zfinal/releases/download/v0.28.12/zfinal-v0.28.12.tar.gz",
         .hash = "...",  // `zig fetch` 自动填
     },
 },

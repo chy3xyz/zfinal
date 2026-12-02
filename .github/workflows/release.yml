@@ -84,14 +84,21 @@ jobs:
       with:
         path: dist
 
-    - name: Collect binaries + SHA256SUMS
+    - name: Collect binaries + source tarball + SHA256SUMS
       run: |
         set -euo pipefail
         mkdir -p release
         cp dist/zf-linux-x86_64/zf  release/zf-linux-x86_64
         cp dist/zf-macos-aarch64/zf release/zf-macos-aarch64
         chmod +x release/zf-*
-        (cd release && sha256sum zf-linux-x86_64 zf-macos-aarch64 > SHA256SUMS && cat SHA256SUMS)
+        # Source tree for `zig fetch` over plain HTTPS (closes #10). Prefix matches
+        # GitHub's auto tag archive (`zfinal-0.28.x/`) so the package hash equals
+        # the git+https pin. Asset name must end in `.tar.gz` (Zig Content-Disposition).
+        tag="$GITHUB_REF_NAME"
+        bare="${tag#v}"
+        git archive --format=tar.gz --prefix="zfinal-${bare}/" \
+          -o "release/zfinal-${tag}.tar.gz" HEAD
+        (cd release && sha256sum zf-linux-x86_64 zf-macos-aarch64 "zfinal-${tag}.tar.gz" > SHA256SUMS && cat SHA256SUMS)
 
     - name: Extract release notes from CHANGELOG
       run: |
@@ -112,12 +119,19 @@ jobs:
         GH_TOKEN: ${{ github.token }}
       run: |
         set -euo pipefail
-        if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-          gh release upload "$GITHUB_REF_NAME" release/zf-linux-x86_64 release/zf-macos-aarch64 release/SHA256SUMS --clobber
-          gh release edit "$GITHUB_REF_NAME" --notes-file release/RELEASE_NOTES.md
+        tag="$GITHUB_REF_NAME"
+        assets=(
+          release/zf-linux-x86_64
+          release/zf-macos-aarch64
+          "release/zfinal-${tag}.tar.gz"
+          release/SHA256SUMS
+        )
+        if gh release view "$tag" >/dev/null 2>&1; then
+          gh release upload "$tag" "${assets[@]}" --clobber
+          gh release edit "$tag" --notes-file release/RELEASE_NOTES.md
         else
-          gh release create "$GITHUB_REF_NAME" \
-            --title "ZFinal $GITHUB_REF_NAME" \
+          gh release create "$tag" \
+            --title "ZFinal $tag" \
             --notes-file release/RELEASE_NOTES.md \
-            release/zf-linux-x86_64 release/zf-macos-aarch64 release/SHA256SUMS
+            "${assets[@]}"
         fi

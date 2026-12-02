@@ -4,6 +4,15 @@ Chronological record of every significant change. Append-only. Newest first.
 
 ---
 
+## 2026-12-02 — v0.28.13 zent 0.97.6 + release source tarball (#10)
+
+**Session**: Adapt to zent v0.97.6; fix GitHub issue #10
+**Changes**:
+1. Root + zent-shop pins `v0.97.4` → `v0.97.6` (`a80b44c`); no zfinal API code changes.
+2. Docs / CHANGELOG / version → 0.28.13. gate-quick green.
+3. **#10**: `release.yml` ships `zfinal-vX.Y.Z.tar.gz`; uploaded asset on v0.28.12; README/scaffold prefer HTTPS release URL.
+**Next**: ship tag when asked.
+
 ## 2026-12-01 — v0.28.12 Zig 0.17.1 + KA/Expect + zent 0.97.4
 
 **Session**: Pin 0.17.1; then 近期/可做; then zent upgrade

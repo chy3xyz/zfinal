@@ -1,6 +1,6 @@
 # 发布与质量门（productized）
 
-> **版本**：对齐 v0.28.12 · Zig `0.17.1`（仓库根 `.zig-version`）· ADR-014  
+> **版本**：对齐 v0.28.13 · Zig `0.17.1`（仓库根 `.zig-version`）· ADR-014  
 > Related: [best_practices.md](best_practices.md) · [`PRODUCTION_AUDIT.md`](../PRODUCTION_AUDIT.md) · [module_marketplace.md](module_marketplace.md)
 
 本地与 CI 共用**同一入口**，避免“文档里的命令列表”与流水线漂移。
@@ -67,13 +67,17 @@ tag `v*` 推送后依次：
 
 1. `release-gate`：`quality_gate.sh release --strict`（脏树即失败）+ `install-zf -Doptimize=ReleaseSafe`；
 2. `release-macos`：同样构建 macOS `zf`；
-3. `publish`（唯一持有 `contents: write` 的 job）：下载两个产物 → 生成 **`SHA256SUMS`** →
-   从 `CHANGELOG.md` 抽取该版本段落作为 release notes → `gh release create`。
-   重复执行（重推 tag）走 `gh release upload/edit`，是幂等的。
+3. `publish`（唯一持有 `contents: write` 的 job）：下载两个产物 →
+   `git archive` 打出源码包 **`zfinal-vX.Y.Z.tar.gz`**（前缀 `zfinal-X.Y.Z/`，
+   与 GitHub auto archive 同布局，package hash 与 `git+https` pin 一致）→
+   生成 **`SHA256SUMS`** → 从 `CHANGELOG.md` 抽取该版本段落作为 release notes →
+   `gh release create`。重复执行（重推 tag）走 `gh release upload/edit`，是幂等的。
 
-产物命名：`zf-linux-x86_64`、`zf-macos-aarch64`；校验：
+产物命名：`zf-linux-x86_64`、`zf-macos-aarch64`、`zfinal-vX.Y.Z.tar.gz`；校验：
 ```bash
 sha256sum -c SHA256SUMS   # 下载后
+# 依赖方优先用 release 资产（纯 HTTPS GET，避开 git smart-HTTP / 代理问题 #10）：
+#   zig fetch --save https://github.com/chy3xyz/zfinal/releases/download/vX.Y.Z/zfinal-vX.Y.Z.tar.gz
 ```
 
 > GitHub Actions 已钉 **commit SHA**（可读版本号作为行尾注释），由 Dependabot 负责升级。
