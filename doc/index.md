@@ -1,11 +1,9 @@
-# ZFinal — AI Speedrun Zig Web Framework
+# ZFinal — AI-first Zig web framework
 
-> **🤖 If you are an AI agent: read `.claude/skills/zfinal-onboarding.md` first.**  
-> **Best practices hub:** [best_practices.md](best_practices.md)（任务索引 + v0.20.x 能力时间线）
+> **If you are an AI agent: read `.claude/skills/zfinal-onboarding.md` first.**  
+> **Best practices hub:** [best_practices.md](best_practices.md)
 
-ZFinal is a high-performance Zig web framework **designed for AI-driven development**.
-Generated files mark `// ── ai-edit-zone: …`; `zf` emits JSON manifests; `zfinal.ZfTool`
-can invoke generators in-process. Current release: **v0.28.13**. Zig 0.17 quality review: [zig017_quality_review.md](zig017_quality_review.md) (toolchain `0.17.1` pinned by repo-root `.zig-version`).
+**ZFinal** is a Zig web framework for APIs and BFFs: HTTP, ORM, CSRF, metrics, WebSocket, plus `zf` JSON codegen and `ai-edit-zone` markers. Current release: **v0.28.16**. Toolchain: **Zig 0.17.1** (`.zig-version`). Quality review: [zig017_quality_review.md](zig017_quality_review.md). Machine-oriented map: [`llms.txt`](../llms.txt). Public README + FAQ: [../README.md](../README.md).
 
 ## Why ZFinal
 

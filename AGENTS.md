@@ -8,7 +8,8 @@
 > (`manifestFromSql` **and** `manifestFromZent`).
 > When you (an AI agent) start a ZFinal task, read
 > `.claude/skills/zfinal-onboarding.md` first. For graphs / e-commerce,
-> load `.claude/skills/zfinal-zent-ai.md`.
+> load `.claude/skills/zfinal-zent-ai.md`. Public definition + FAQ:
+> `README.md`. Machine map: `llms.txt`.
 
 > **🛑 RULE: Use `zf` CLI tools. Never hand-code Zig from scratch.**
 

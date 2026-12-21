@@ -1,77 +1,59 @@
-# 快速开始
+# Getting started with ZFinal
 
-## 1. 环境要求
+ZFinal is an AI-first Zig web framework. This page gets a new app running on **Zig 0.17.1**.
 
-- **Zig**: 0.16.0
-- **OS**: macOS, Linux, Windows (WSL)
+Chinese overview: [README_CN.md](../README_CN.md). Agent path: [ai-quickstart.md](ai-quickstart.md).
 
-## 2. 安装 zf 工具
+## 1. Requirements
 
-`zf` 是 ZFinal 的命令行工具，用于快速创建项目脚手架。
+- **Zig 0.17.1** (see repo-root `.zig-version`)
+- SQLite (default). Optional: libpq / libmysqlclient
+- macOS or Linux (Windows via WSL)
+
+## 2. Build the CLI
 
 ```bash
-# 克隆仓库
-git clone https://github.com/your-repo/zfinal.git
+git clone https://github.com/chy3xyz/zfinal.git
 cd zfinal
-
-# 编译并安装工具
-zig build install
-
-# 将工具添加到 PATH (可选，或者直接使用 ./zig-out/bin/zf)
-export PATH=$PATH:$(pwd)/zig-out/bin
+zig build install-zf
+export PATH="$PATH:$(pwd)/zig-out/bin"
+zf version
 ```
 
-## 3. 创建第一个项目
-
-使用 `zf` 创建一个名为 `myapp` 的新项目：
+## 3. Create a project
 
 ```bash
 zf new myapp
-```
-
-这将生成以下目录结构：
-
-```
-myapp/
-├── build.zig           # 构建脚本
-├── build.zig.zon       # 依赖配置
-└── src/
-    ├── main.zig        # 应用入口
-    ├── config/         # 配置层
-    │   ├── config.zig
-    │   ├── routes.zig
-    │   └── db_init.zig
-    ├── controller/     # 控制器层
-    │   └── index_controller.zig
-    ├── model/          # 模型层
-    │   └── user.zig
-    └── interceptor/    # 拦截器层
-        └── interceptors.zig
-```
-
-## 4. 运行项目
-
-进入项目目录并运行：
-
-```bash
 cd myapp
 zig build run
 ```
 
-访问 `http://localhost:8080`，你应该能看到欢迎信息：
+`zf new` scaffolds `build.zig`, `build.zig.zon`, `src/`, AI skills, and CI. The generated app depends on the ZFinal **release tarball** (plain HTTPS).
 
-```json
-{
-  "message": "Welcome to zfinal!",
-  "version": "0.1.0"
-}
+## 4. Add CRUD from SQL
+
+```bash
+cat > schema.sql << 'EOF'
+CREATE TABLE users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT UNIQUE NOT NULL,
+    email TEXT NOT NULL
+);
+EOF
+
+zf crud:sql schema.sql --json
+# Edit only // ── ai-edit-zone: … blocks
+zf check && zig build test
+zig build run
 ```
 
-## 5. 开发流程
+Graph-heavy domains (shop / social): `zf crud:zent schema.zent --json`. See [zent.md](zent.md).
 
-ZFinal 遵循 MVC 模式：
+## 5. Where to go next
 
-1.  **Model**: 在 `src/model/` 定义数据模型。
-2.  **Controller**: 在 `src/controller/` 编写业务逻辑。
-3.  **Route**: 在 `src/config/routes.zig` 注册路由。
-4.  **View**: 目前主要支持 JSON 和 文本渲染，HTML 模板正在规划中。
+| Goal | Doc |
+|------|-----|
+| 5-minute AI walkthrough | [ai-quickstart.md](ai-quickstart.md) |
+| CLI reference | [zf_cli.md](zf_cli.md) |
+| Production contract | [../PRODUCTION_AUDIT.md](../PRODUCTION_AUDIT.md) |
+| Doc map | [index.md](index.md) |

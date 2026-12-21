@@ -1,0 +1,38 @@
+# ZFinal
+
+> ZFinal is an AI-first Zig web framework (HTTP, ORM, CSRF, metrics, WebSocket) with a `zf` CLI that emits JSON manifests and `ai-edit-zone` markers. Zig 0.17.1. MIT. Repo: https://github.com/chy3xyz/zfinal
+
+ZFinal targets API/BFF apps. Pin Zig 0.17.1. Prefer the GitHub Release tarball for `zig fetch`. Default production posture: reverse-proxy TLS and `force_connection_close=true` on ZFinal until keep-alive soak is promoted.
+
+## Docs
+
+- [README](https://github.com/chy3xyz/zfinal/blob/main/README.md): definition, install, quick start, FAQ
+- [README_CN](https://github.com/chy3xyz/zfinal/blob/main/README_CN.md): Chinese README
+- [Doc index](https://github.com/chy3xyz/zfinal/blob/main/doc/index.md): map for humans and agents
+- [AI quickstart](https://github.com/chy3xyz/zfinal/blob/main/doc/ai-quickstart.md): 5-minute `zf crud:sql` / `zf crud:zent`
+- [Getting started](https://github.com/chy3xyz/zfinal/blob/main/doc/getting_started.md): toolchain and `zf new`
+- [Best practices](https://github.com/chy3xyz/zfinal/blob/main/doc/best_practices.md): task index and capability timeline
+- [zent](https://github.com/chy3xyz/zfinal/blob/main/doc/zent.md): peer ORM for graphs / e-commerce
+- [Production audit](https://github.com/chy3xyz/zfinal/blob/main/PRODUCTION_AUDIT.md): deployment contract
+- [Reverse proxy](https://github.com/chy3xyz/zfinal/blob/main/doc/reverse_proxy.md): TLS + keep-alive split
+- [AGENTS.md](https://github.com/chy3xyz/zfinal/blob/main/AGENTS.md): agent hard rules
+- [Onboarding skill](https://github.com/chy3xyz/zfinal/blob/main/.claude/skills/zfinal-onboarding.md): 30-second agent orientation
+
+## Install
+
+```
+zig fetch --save https://github.com/chy3xyz/zfinal/releases/download/v0.28.16/zfinal-v0.28.16.tar.gz
+```
+
+## Agent contract
+
+1. Read `.claude/skills/zfinal-onboarding.md`
+2. Generate with `zf crud:sql` or `zf crud:zent` and `--json`
+3. Edit only `ai-edit-zone` blocks
+4. Run `zf check && zig build test`
+
+## Optional
+
+- [CHANGELOG](https://github.com/chy3xyz/zfinal/blob/main/CHANGELOG.md)
+- [SECURITY](https://github.com/chy3xyz/zfinal/blob/main/SECURITY.md)
+- [CLI](https://github.com/chy3xyz/zfinal/blob/main/doc/zf_cli.md)
