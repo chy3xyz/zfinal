@@ -61,11 +61,7 @@ pub const Config = struct {
             if (std.mem.indexOf(u8, trimmed, "=")) |eq_pos| {
                 const key = std.mem.trim(u8, trimmed[0..eq_pos], &std.ascii.whitespace);
                 const value = std.mem.trim(u8, trimmed[eq_pos + 1 ..], &std.ascii.whitespace);
-
-                const key_copy = try self.allocator.dupe(u8, key);
-                const value_copy = try self.allocator.dupe(u8, value);
-
-                try self.data.put(key_copy, value_copy);
+                try self.set(key, value);
             }
         }
     }
@@ -79,8 +75,6 @@ pub const Config = struct {
 
         var it = parsed.value.object.iterator();
         while (it.next()) |entry| {
-            const key_copy = try self.allocator.dupe(u8, entry.key_ptr.*);
-
             const value_str = switch (entry.value_ptr.*) {
                 .string => |s| try self.allocator.dupe(u8, s),
                 .integer => |i| try std.fmt.allocPrint(self.allocator, "{d}", .{i}),
@@ -88,9 +82,21 @@ pub const Config = struct {
                 .bool => |b| try self.allocator.dupe(u8, if (b) "true" else "false"),
                 else => try self.allocator.dupe(u8, ""),
             };
+            errdefer self.allocator.free(value_str);
 
-            try self.data.put(key_copy, value_str);
+            try self.putOwnedValue(entry.key_ptr.*, value_str);
         }
+    }
+
+    fn putOwnedValue(self: *Config, key: []const u8, owned_value: []const u8) !void {
+        if (self.data.getPtr(key)) |existing| {
+            self.allocator.free(existing.*);
+            existing.* = owned_value;
+            return;
+        }
+        const key_copy = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(key_copy);
+        try self.data.put(key_copy, owned_value);
     }
 
     /// 获取配置值
@@ -117,11 +123,11 @@ pub const Config = struct {
         return error.InvalidBool;
     }
 
-    /// 设置配置值
+    /// 设置配置值（重复 key 原地更新并释放旧值，避免泄漏）
     pub fn set(self: *Config, key: []const u8, value: []const u8) !void {
-        const key_copy = try self.allocator.dupe(u8, key);
         const value_copy = try self.allocator.dupe(u8, value);
-        try self.data.put(key_copy, value_copy);
+        errdefer self.allocator.free(value_copy);
+        try self.putOwnedValue(key, value_copy);
     }
 };
 
@@ -167,4 +173,8 @@ test "config json parsing" {
     try std.testing.expectEqualStrings("8080", config.get("port").?);
     try std.testing.expectEqualStrings("localhost", config.get("host").?);
     try std.testing.expectEqualStrings("true", config.get("debug").?);
+
+    // Overwriting existing keys via set() must free the old value (testing allocator checks leaks)
+    try config.set("port", "9090");
+    try std.testing.expectEqualStrings("9090", config.get("port").?);
 }

@@ -86,10 +86,16 @@ pub fn signUp(
     try db.commit();
 
     const token = try issueToken(allocator, jwt_secret, user_id, org_id, "admin", jwt_ttl_sec);
+    errdefer allocator.free(token);
     const refresh_token = try issueRefreshToken(db, allocator, user_id);
+    errdefer allocator.free(refresh_token);
     const verify_token = try issueVerifyToken(db, allocator, user_id);
+    errdefer allocator.free(verify_token);
     const email_owned = try allocator.dupe(u8, email);
+    errdefer allocator.free(email_owned);
     const name_owned = try allocator.dupe(u8, name);
+    errdefer allocator.free(name_owned);
+    const role_owned = try allocator.dupe(u8, "admin");
     return .{
         .token = token,
         .refresh_token = refresh_token,
@@ -98,7 +104,7 @@ pub fn signUp(
         .email = email_owned,
         .name = name_owned,
         .org_id = org_id,
-        .role = try allocator.dupe(u8, "admin"),
+        .role = role_owned,
         .email_verified = false,
     };
 }
@@ -132,13 +138,16 @@ pub fn signIn(
     );
     defer mrs.deinit();
     var org_id: ?[]const u8 = null;
+    errdefer if (org_id) |o| allocator.free(o);
     var role: ?[]const u8 = null;
+    errdefer if (role) |r| allocator.free(r);
     if (mrs.next()) {
         org_id = try allocator.dupe(u8, mrs.getText(0).?);
         role = try allocator.dupe(u8, mrs.getText(1).?);
     }
 
     const token = try issueToken(allocator, jwt_secret, id, org_id, role, jwt_ttl_sec);
+    errdefer allocator.free(token);
     const refresh_token = try issueRefreshToken(db, allocator, id);
     return .{
         .token = token,
@@ -223,6 +232,11 @@ pub fn resetPassword(db: *zfinal.DB, allocator: std.mem.Allocator, raw_token: []
         .{ .int = user_id },
     });
     try db.execParams("UPDATE auth_tokens SET used_at = datetime('now') WHERE id = ?", &.{.{ .int = token_id }});
+    // Revoke all outstanding refresh tokens so compromised sessions cannot continue after reset.
+    _ = try db.execParams(
+        "UPDATE auth_tokens SET used_at = datetime('now') WHERE user_id = ? AND type = ? AND used_at IS NULL",
+        &.{ .{ .int = user_id }, .{ .text = "refresh" } },
+    );
     try db.commit();
 }
 

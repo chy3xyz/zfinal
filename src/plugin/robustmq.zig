@@ -374,6 +374,7 @@ pub const RobustMQTransport = struct {
 
     fn writeFrame(self: *Self, payload: []const u8) !void {
         const s = self.stream orelse return error.NotConnected;
+        if (payload.len > std.math.maxInt(i32)) return error.FrameTooLarge;
         var size_be: [4]u8 = undefined;
         writeI32(&size_be, @intCast(payload.len));
         var wbuf: [8192]u8 = undefined;
@@ -412,6 +413,7 @@ fn parseBootstrap(bootstrap: []const u8) !struct { []const u8, u16 } {
     // Take first host:port from "h1:9092,h2:9092"
     const first = if (std.mem.indexOfScalar(u8, bootstrap, ',')) |i| bootstrap[0..i] else bootstrap;
     const trimmed = std.mem.trim(u8, first, " \t");
+    if (trimmed.len == 0) return error.InvalidBootstrap;
     if (std.mem.lastIndexOfScalar(u8, trimmed, ':')) |colon| {
         const host = trimmed[0..colon];
         const port = try std.fmt.parseInt(u16, trimmed[colon + 1 ..], 10);
@@ -531,8 +533,19 @@ pub const KafkaProducer = struct {
         if (self.transport) |*t| t.deinit();
         self.transport = null;
         self.unlockTransport();
+        var it = self.topic_stats.keyIterator();
+        while (it.next()) |k| self.allocator.free(k.*);
         self.topic_stats.deinit();
         self.* = undefined;
+    }
+
+    /// Caller MUST hold `state_mutex`.
+    fn getOrCreateStatsLocked(self: *Self, topic: []const u8) !*TopicStats {
+        if (self.topic_stats.getPtr(topic)) |existing| return existing;
+        const key_copy = try self.allocator.dupe(u8, topic);
+        errdefer self.allocator.free(key_copy);
+        try self.topic_stats.put(key_copy, .{});
+        return self.topic_stats.getPtr(key_copy).?;
     }
 
     pub fn send(self: *Self, msg: KafkaMessage) !void {
@@ -556,10 +569,9 @@ pub const KafkaProducer = struct {
 
         self.lockState();
         defer self.unlockState();
-        const entry = try self.topic_stats.getOrPut(msg.topic);
-        if (!entry.found_existing) entry.value_ptr.* = .{};
-        entry.value_ptr.produced += 1;
-        entry.value_ptr.last_produced_at = nowSeconds();
+        const stats = try self.getOrCreateStatsLocked(msg.topic);
+        stats.produced += 1;
+        stats.last_produced_at = nowSeconds();
     }
 
     pub fn sendBatch(self: *Self, messages: []const KafkaMessage) !void {
@@ -595,9 +607,8 @@ pub const KafkaProducer = struct {
     fn bumpFailed(self: *Self, topic: []const u8) !void {
         self.lockState();
         defer self.unlockState();
-        const entry = try self.topic_stats.getOrPut(topic);
-        if (!entry.found_existing) entry.value_ptr.* = .{};
-        entry.value_ptr.failed += 1;
+        const stats = try self.getOrCreateStatsLocked(topic);
+        stats.failed += 1;
     }
 };
 
@@ -728,21 +739,25 @@ pub const KafkaConsumer = struct {
 
     pub fn subscribe(self: *Self, topic: []const u8, handler: *const fn (KafkaMessage) void) !void {
         const topic_copy = try self.allocator.dupe(u8, topic);
-        errdefer self.allocator.free(topic_copy);
+        var key_owned = true;
+        errdefer if (key_owned) self.allocator.free(topic_copy);
 
         self.lockState();
         defer self.unlockState();
 
-        // `put` replaces an existing entry and frees our `topic_copy` on
-        // collision; detect that so we do not leak the duplicate.
+        // `getOrPut` keeps the existing key on collision; release our extra
+        // copy and transfer ownership cleanly so a later OOM never double-frees
+        // or passes a freed slice to `putOffsetLocked`.
         const gop = try self.subscriptions.getOrPut(topic_copy);
         if (gop.found_existing) {
             self.allocator.free(topic_copy);
+            key_owned = false;
             gop.value_ptr.* = .{ .topic = gop.key_ptr.*, .handler = handler };
         } else {
+            key_owned = false;
             gop.value_ptr.* = .{ .topic = topic_copy, .handler = handler };
         }
-        try self.putOffsetLocked(topic_copy, 0, 0);
+        try self.putOffsetLocked(gop.key_ptr.*, 0, 0);
         std.log.info("[KafkaConsumer] Subscribed to topic: {s}", .{topic});
     }
 
@@ -993,6 +1008,7 @@ pub const KafkaConsumer = struct {
             .sticky => "sticky",
         };
 
+        const session_timeout: i32 = @intCast(@min(self.config.session_timeout_ms, @as(u64, std.math.maxInt(i32))));
         self.lockTransport();
         const t = self.transportPtr() catch |err| {
             self.unlockTransport();
@@ -1001,7 +1017,7 @@ pub const KafkaConsumer = struct {
         var result = t.joinGroup(
             self.config.group_id,
             member,
-            @intCast(self.config.session_timeout_ms),
+            session_timeout,
             30000,
             "consumer",
             protocol_name,
@@ -1026,7 +1042,7 @@ pub const KafkaConsumer = struct {
         self.unlockState();
 
         const assignment_bytes = if (result.isLeader())
-            try self.leaderSyncAssign(&result, topics.items)
+            try self.leaderSyncAssign(&result, topics.items, generation, result.member_id)
         else blk: {
             self.lockTransport();
             defer self.unlockTransport();
@@ -1034,7 +1050,7 @@ pub const KafkaConsumer = struct {
             break :blk try sync_transport.syncGroup(
                 self.config.group_id,
                 generation,
-                new_member,
+                result.member_id,
                 &.{},
             );
         };
@@ -1059,7 +1075,8 @@ pub const KafkaConsumer = struct {
         try self.ensureTransport();
         self.lockTransport();
         defer self.unlockTransport();
-        try self.transportPtr().heartbeat(self.config.group_id, generation, member);
+        const t = try self.transportPtr();
+        try t.heartbeat(self.config.group_id, generation, member);
     }
 
     pub fn leave(self: *Self) !void {
@@ -1085,10 +1102,12 @@ pub const KafkaConsumer = struct {
         if (member.len == 0) return;
 
         try self.ensureTransport();
-        self.lockTransport();
-        const leave_result = try self.transportPtr().leaveGroup(self.config.group_id, member);
-        self.unlockTransport();
-        try leave_result;
+        {
+            self.lockTransport();
+            defer self.unlockTransport();
+            const t = try self.transportPtr();
+            try t.leaveGroup(self.config.group_id, member);
+        }
 
         self.lockState();
         defer self.unlockState();
@@ -1141,7 +1160,13 @@ pub const KafkaConsumer = struct {
         return self.is_running;
     }
 
-    fn leaderSyncAssign(self: *Self, result: *KafkaWireFormat.JoinGroupResult, topics: []const []const u8) ![]u8 {
+    fn leaderSyncAssign(
+        self: *Self,
+        result: *KafkaWireFormat.JoinGroupResult,
+        topics: []const []const u8,
+        generation: i32,
+        my_member_id: []const u8,
+    ) ![]u8 {
         var member_ids = try self.allocator.alloc([]const u8, result.members.len);
         defer self.allocator.free(member_ids);
         for (result.members, 0..) |m, i| member_ids[i] = m.member_id;
@@ -1174,6 +1199,7 @@ pub const KafkaConsumer = struct {
                 .range => try KafkaWireFormat.rangeAssign(self.allocator, pc, member_ids.len),
                 .sticky => blk: {
                     var previous = try self.allocator.alloc(?[]const i32, member_ids.len);
+                    @memset(previous, null);
                     defer {
                         for (previous) |prev| {
                             if (prev) |p| self.allocator.free(p);
@@ -1208,6 +1234,7 @@ pub const KafkaConsumer = struct {
         }
 
         var my_bytes: ?[]u8 = null;
+        errdefer if (my_bytes) |owned| self.allocator.free(owned);
         for (member_ids, 0..) |mid, mi| {
             var tps = try self.allocator.alloc(KafkaWireFormat.TopicPartitions, topics.len);
             defer self.allocator.free(tps);
@@ -1215,9 +1242,14 @@ pub const KafkaConsumer = struct {
                 tps[ti] = .{ .topic = t, .partitions = topic_ranges[ti][mi] };
             }
             const bytes = try KafkaWireFormat.buildMemberAssignmentTopics(self.allocator, tps);
+            var bytes_owned = true;
+            errdefer if (bytes_owned) self.allocator.free(bytes);
             try assigns.append(self.allocator, .{ .member_id = mid, .assignment = bytes });
-            if (std.mem.eql(u8, mid, self.member_id)) {
-                my_bytes = try self.allocator.dupe(u8, bytes);
+            bytes_owned = false;
+            if (std.mem.eql(u8, mid, my_member_id)) {
+                const dup = try self.allocator.dupe(u8, bytes);
+                if (my_bytes) |prev| self.allocator.free(prev);
+                my_bytes = dup;
             }
         }
 
@@ -1228,8 +1260,8 @@ pub const KafkaConsumer = struct {
         };
         const received = t.syncGroup(
             self.config.group_id,
-            self.generation_id,
-            self.member_id,
+            generation,
+            my_member_id,
             assigns.items,
         ) catch |err| {
             self.unlockTransport();
@@ -1238,10 +1270,18 @@ pub const KafkaConsumer = struct {
         self.unlockTransport();
         defer self.allocator.free(received);
         if (received.len > 0) {
-            if (my_bytes) |owned| self.allocator.free(owned);
-            return try self.allocator.dupe(u8, received);
+            const out = try self.allocator.dupe(u8, received);
+            if (my_bytes) |owned| {
+                self.allocator.free(owned);
+                my_bytes = null;
+            }
+            return out;
         }
-        return my_bytes orelse try self.allocator.alloc(u8, 0);
+        if (my_bytes) |owned| {
+            my_bytes = null;
+            return owned;
+        }
+        return try self.allocator.alloc(u8, 0);
     }
 
     /// Caller MUST hold `transport_mutex` (may issue a Metadata round-trip).
@@ -1258,14 +1298,24 @@ pub const KafkaConsumer = struct {
         var parsed = try KafkaWireFormat.parseMemberAssignment(self.allocator, bytes);
         defer parsed.deinit(self.allocator);
         for (parsed.items) |tp| {
-            const topic_key = try self.allocator.dupe(u8, tp.topic);
-            errdefer self.allocator.free(topic_key);
             const parts = try self.allocator.dupe(i32, tp.partitions);
-            errdefer self.allocator.free(parts);
-            try self.assigned.put(topic_key, parts);
+            var parts_owned = true;
+            errdefer if (parts_owned) self.allocator.free(parts);
+            const topic_ref: []const u8 = if (self.assigned.getPtr(tp.topic)) |existing| blk: {
+                self.allocator.free(existing.*);
+                existing.* = parts;
+                parts_owned = false;
+                break :blk tp.topic;
+            } else blk: {
+                const topic_key = try self.allocator.dupe(u8, tp.topic);
+                errdefer self.allocator.free(topic_key);
+                try self.assigned.put(topic_key, parts);
+                parts_owned = false;
+                break :blk topic_key;
+            };
             for (parts) |p| {
-                if (self.offsetLocked(topic_key, p) == null) {
-                    try self.putOffsetLocked(topic_key, p, 0);
+                if (self.offsetLocked(topic_ref, p) == null) {
+                    try self.putOffsetLocked(topic_ref, p, 0);
                 }
             }
         }
@@ -1305,11 +1355,13 @@ pub const KafkaConsumer = struct {
     fn putOffsetLocked(self: *Self, topic: []const u8, partition: i32, offset: i64) !void {
         var key_buf: [512]u8 = undefined;
         const key = try offsetKeyBuf(&key_buf, topic, partition);
-        const gop = try self.offsets.getOrPut(key);
-        if (!gop.found_existing) {
-            gop.key_ptr.* = try self.allocator.dupe(u8, key);
+        if (self.offsets.getPtr(key)) |existing| {
+            existing.* = offset;
+            return;
         }
-        gop.value_ptr.* = offset;
+        const key_copy = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(key_copy);
+        try self.offsets.put(key_copy, offset);
     }
 
     fn removeOffsetsForTopic(self: *Self, topic: []const u8) void {
@@ -1580,8 +1632,8 @@ pub const KafkaWireFormat = struct {
         const count = readI32(buf[off.*..][0..4]);
         off.* += 4;
         if (count < 0) return;
-        const nbytes = @as(usize, @intCast(count)) * 4;
-        if (off.* + nbytes > buf.len) return error.InvalidResponse;
+        const nbytes = std.math.mul(usize, @intCast(count), 4) catch return error.InvalidResponse;
+        if (nbytes > buf.len - off.*) return error.InvalidResponse;
         off.* += nbytes;
     }
 
@@ -1893,7 +1945,8 @@ pub const KafkaWireFormat = struct {
         if (off + 4 > bytes.len) return error.InvalidResponse;
         const topic_count = readI32(bytes[off..][0..4]);
         off += 4;
-        if (topic_count < 0) return error.InvalidResponse;
+        // Each topic entry requires at least 2 (topic len) + 4 (partition count) = 6 bytes.
+        if (topic_count < 0 or @as(usize, @intCast(topic_count)) > (bytes.len - off) / 6) return error.InvalidResponse;
         var items = try allocator.alloc(TopicPartitions, @intCast(topic_count));
         var filled: usize = 0;
         errdefer {
@@ -1909,7 +1962,7 @@ pub const KafkaWireFormat = struct {
             if (off + 4 > bytes.len) return error.InvalidResponse;
             const pcount = readI32(bytes[off..][0..4]);
             off += 4;
-            if (pcount < 0) return error.InvalidResponse;
+            if (pcount < 0 or @as(usize, @intCast(pcount)) > (bytes.len - off) / 4) return error.InvalidResponse;
             const parts = try allocator.alloc(i32, @intCast(pcount));
             errdefer allocator.free(parts);
             var pi: usize = 0;
@@ -1924,7 +1977,10 @@ pub const KafkaWireFormat = struct {
         if (off + 4 <= bytes.len) {
             const ulen = readI32(bytes[off..][0..4]);
             off += 4;
-            if (ulen > 0) off += @intCast(ulen);
+            if (ulen > 0) {
+                if (@as(usize, @intCast(ulen)) > bytes.len - off) return error.InvalidResponse;
+                off += @intCast(ulen);
+            }
         }
         return .{ .items = items };
     }
@@ -1984,7 +2040,8 @@ pub const KafkaWireFormat = struct {
         if (off + 4 > resp.len) return error.InvalidResponse;
         const member_count = readI32(resp[off..][0..4]);
         off += 4;
-        if (member_count < 0) return error.InvalidResponse;
+        // Each member requires at least 2 (member_id len) + 4 (metadata len) = 6 bytes.
+        if (member_count < 0 or @as(usize, @intCast(member_count)) > (resp.len - off) / 6) return error.InvalidResponse;
         var members = try allocator.alloc(JoinGroupMember, @intCast(member_count));
         var filled: usize = 0;
         errdefer {
@@ -2205,7 +2262,9 @@ pub const KafkaWireFormat = struct {
                 allocator.free(values);
             }
             for (values) |v| {
-                try out.append(allocator, try allocator.dupe(u8, v));
+                const dup = try allocator.dupe(u8, v);
+                errdefer allocator.free(dup);
+                try out.append(allocator, dup);
             }
             i = batch_end -| 1;
         }
@@ -2245,6 +2304,7 @@ pub const KafkaWireFormat = struct {
             roff += n5;
             if (val_len < 0 or roff + @as(usize, @intCast(val_len)) > rec.len) break;
             const val = try allocator.dupe(u8, rec[roff .. roff + @as(usize, @intCast(val_len))]);
+            errdefer allocator.free(val);
             try out.append(allocator, val);
         }
         return try out.toOwnedSlice(allocator);
@@ -2252,16 +2312,15 @@ pub const KafkaWireFormat = struct {
 
     fn readVarint(buf: []const u8) !struct { i32, usize } {
         var result: u32 = 0;
-        var shift: u5 = 0;
         var i: usize = 0;
         while (i < buf.len and i < 5) : (i += 1) {
             const b = buf[i];
+            const shift: u5 = @intCast(i * 7);
             result |= @as(u32, b & 0x7f) << shift;
             if ((b & 0x80) == 0) {
                 const decoded: i32 = @as(i32, @bitCast(result >> 1)) ^ -@as(i32, @intCast(result & 1));
                 return .{ decoded, i + 1 };
             }
-            shift += 7;
         }
         return error.InvalidVarint;
     }
@@ -3058,4 +3117,46 @@ test "QueueRobustMQClient offline publish" {
     try q.publish("orders.created", "{\"id\":1}");
     try q.publishKeyed("orders.created", "1", "{\"id\":1}");
     try std.testing.expectEqual(@as(u64, 2), q.getTopicStats("orders.created").?.produced);
+}
+
+test "robustmq regressions: resubscribe, transient topic key, varint overflow, assignment OOM bomb, heartbeat/leave" {
+    const a = std.testing.allocator;
+
+    // 1. Producer owns topic_stats key (transient heap topic freed immediately).
+    var producer = KafkaProducer.init(a, .{});
+    defer producer.deinit();
+    {
+        const dyn_topic = try a.dupe(u8, "ephemeral.topic");
+        defer a.free(dyn_topic);
+        try producer.send(.{
+            .topic = dyn_topic,
+            .key = null,
+            .value = "v",
+            .headers = &.{},
+            .timestamp = nowSeconds(),
+        });
+    }
+    try std.testing.expectEqual(@as(u64, 1), producer.getTopicStats("ephemeral.topic").?.produced);
+
+    // 2. Consumer re-subscribe must not UAF, and heartbeat/leave must compile and run.
+    var consumer = KafkaConsumer.init(a, .{});
+    defer consumer.deinit();
+    const h = struct {
+        fn cb(_: KafkaMessage) void {}
+    }.cb;
+    try consumer.subscribe("dup.topic", h);
+    try consumer.subscribe("dup.topic", h);
+    try consumer.heartbeat();
+    try consumer.leave();
+
+    // 3. 5-byte malformed varint with continuation bits must return error, not overflow-panic u5 shift.
+    const bad_varint = [_]u8{ 0x80, 0x80, 0x80, 0x80, 0x80 };
+    try std.testing.expectError(error.InvalidVarint, KafkaWireFormat.readVarint(&bad_varint));
+
+    // 4. Huge topic_count in malformed MemberAssignment must fail fast without giant allocation.
+    const oom_bomb = [_]u8{ 0x00, 0x00, 0x7f, 0xff, 0xff, 0xff };
+    try std.testing.expectError(error.InvalidResponse, KafkaWireFormat.parseMemberAssignment(a, &oom_bomb));
+
+    // 5. Empty bootstrap must return InvalidBootstrap.
+    try std.testing.expectError(error.InvalidBootstrap, parseBootstrap("   "));
 }

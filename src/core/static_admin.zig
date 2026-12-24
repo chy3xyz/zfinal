@@ -43,15 +43,14 @@ pub const AdminTable = struct {
 /// body — saving ~100% of the response bandwidth for repeat visits.
 pub const StaticFile = struct {
     content: []const u8,
-    mime: []const u8,
+    mime: []const u8 = "text/html; charset=utf-8",
     /// Optional explicit ETag (e.g. "v1.2.3"). If null, derived from
     /// a hash of `content` at handler-creation time.
     etag: ?[]const u8 = null,
 
-    /// Compute a weak ETag from content length + first/last 8 bytes
-    /// (FNV-1a 64-bit). Cheap and stable across builds — clients see
-    /// the same etag for the same embedded content.
-    fn computeEtag(content: []const u8) [18]u8 {
+    /// Compute a weak ETag from sampled bytes + content length (FNV-1a 64-bit).
+    /// Format is `W/"<16 hex>"` = 20 bytes.
+    pub fn computeEtag(content: []const u8) [20]u8 {
         var hash: u64 = 0xcbf29ce484222325; // FNV-1a offset basis
         const step = if (content.len > 64) content.len / 32 else 1;
         var i: usize = 0;
@@ -62,26 +61,20 @@ pub const StaticFile = struct {
         // Mix length in so different-size identical-prefix contents differ.
         hash ^= @as(u64, content.len);
         hash = hash *% 0x100000001b3;
-        var buf: [18]u8 = undefined;
-        _ = std.fmt.bufPrint(&buf, "W/\"{x:0>16}\"", .{hash}) catch "\"x\"";
+        var buf: [20]u8 = undefined;
+        _ = std.fmt.bufPrint(&buf, "W/\"{x:0>16}\"", .{hash}) catch unreachable;
         return buf;
     }
 
-    pub fn handler(_: *const StaticFile) *const fn (*Context) anyerror!void {
+    pub fn handler(comptime self: StaticFile) *const fn (*Context) anyerror!void {
         return struct {
             fn h(ctx: *Context) !void {
-                const sf: *const StaticFile = @fieldParentPtr("h", @This());
-                // Compute etag on each request — cheap (FNV-1a on
-                // sampled bytes) and avoids lifetime issues with a
-                // captured buffer going out of scope.
-                var etag_buf: [18]u8 = undefined;
-                const etag_slice: []const u8 = if (sf.etag) |e| e else blk: {
-                    etag_buf = sf.computeEtag(sf.content);
+                var etag_buf: [20]u8 = undefined;
+                const etag_slice: []const u8 = if (self.etag) |e| e else blk: {
+                    etag_buf = StaticFile.computeEtag(self.content);
                     break :blk &etag_buf;
                 };
-                // Always advertise the etag so clients can cache.
                 try ctx.setHeader("ETag", etag_slice);
-                // Honor client cache: If-None-Match → 304.
                 if (ctx.getHeader("If-None-Match")) |inm| {
                     if (std.mem.eql(u8, inm, etag_slice) or
                         std.mem.eql(u8, inm, "*"))
@@ -90,7 +83,8 @@ pub const StaticFile = struct {
                         return;
                     }
                 }
-                try ctx.renderHtml(sf.content);
+                try ctx.setHeader("Content-Type", self.mime);
+                try ctx.renderText(self.content);
             }
         }.h;
     }
@@ -134,4 +128,27 @@ pub fn serveIndex(comptime html: []const u8) *const fn (*Context) anyerror!void 
             try ctx.renderHtml(html);
         }
     }.h;
+}
+
+test "StaticFile computeEtag produces valid 20-byte weak ETag and handler compiles" {
+    const etag = StaticFile.computeEtag("<h1>Hello</h1>");
+    try std.testing.expectEqual(@as(usize, 20), etag.len);
+    try std.testing.expect(std.mem.startsWith(u8, &etag, "W/\""));
+    try std.testing.expectEqual(@as(u8, '"'), etag[19]);
+    for (etag[3..19]) |c| {
+        try std.testing.expect(std.ascii.isHex(c));
+    }
+
+    const sf = StaticFile{ .content = "body{color:red}", .mime = "text/css" };
+    const Router = @import("router.zig").Router;
+    const oneshot = @import("oneshot.zig");
+    var router = Router.init(std.testing.allocator);
+    defer router.deinit();
+    try router.addWithMethod("/app.css", .GET, sf.handler());
+    try router.seal();
+
+    var res = try oneshot.capture(std.testing.allocator, &router, .GET, "/app.css", .{});
+    defer res.deinit();
+    try std.testing.expectEqual(@as(u16, 200), res.status);
+    try std.testing.expectEqualStrings("body{color:red}", res.body);
 }

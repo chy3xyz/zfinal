@@ -18,12 +18,21 @@ pub fn getSubscription(db: *zfinal.DB, allocator: std.mem.Allocator, org_id: []c
     );
     defer rs.deinit();
     if (!rs.next()) return null;
+    const oid = try allocator.dupe(u8, rs.getText(0).?);
+    errdefer allocator.free(oid);
+    const st = try allocator.dupe(u8, rs.getText(1).?);
+    errdefer allocator.free(st);
+    const sub_id = if (rs.getText(2)) |t| try allocator.dupe(u8, t) else null;
+    errdefer if (sub_id) |t| allocator.free(t);
+    const price_id = if (rs.getText(3)) |t| try allocator.dupe(u8, t) else null;
+    errdefer if (price_id) |t| allocator.free(t);
+    const period_end = if (rs.getText(4)) |t| try allocator.dupe(u8, t) else null;
     return .{
-        .org_id = try allocator.dupe(u8, rs.getText(0).?),
-        .status = try allocator.dupe(u8, rs.getText(1).?),
-        .stripe_subscription_id = if (rs.getText(2)) |t| try allocator.dupe(u8, t) else null,
-        .stripe_price_id = if (rs.getText(3)) |t| try allocator.dupe(u8, t) else null,
-        .current_period_end = if (rs.getText(4)) |t| try allocator.dupe(u8, t) else null,
+        .org_id = oid,
+        .status = st,
+        .stripe_subscription_id = sub_id,
+        .stripe_price_id = price_id,
+        .current_period_end = period_end,
     };
 }
 
@@ -201,6 +210,7 @@ pub fn handleWebhook(
 }
 
 /// Verify Stripe-Signature header when secret present. Mock mode skips.
+/// Uses constant-time comparison and supports multiple `v1=` signatures (key rotation).
 pub fn verifyStripeSignature(
     allocator: std.mem.Allocator,
     webhook_secret: ?[]const u8,
@@ -209,19 +219,42 @@ pub fn verifyStripeSignature(
 ) !bool {
     const secret = webhook_secret orelse return true;
     const hdr = sig_header orelse return false;
-    // Stripe: t=timestamp,v1=hex
+    // Stripe: t=timestamp,v1=hex[,v1=hex2...]
     var t_val: ?[]const u8 = null;
-    var v1_val: ?[]const u8 = null;
-    var iter = std.mem.splitScalar(u8, hdr, ',');
-    while (iter.next()) |part| {
-        if (std.mem.startsWith(u8, part, "t=")) t_val = part[2..];
-        if (std.mem.startsWith(u8, part, "v1=")) v1_val = part[3..];
+    {
+        var iter = std.mem.splitScalar(u8, hdr, ',');
+        while (iter.next()) |raw_part| {
+            const part = std.mem.trim(u8, raw_part, " \t");
+            if (std.mem.startsWith(u8, part, "t=")) {
+                t_val = part[2..];
+                break;
+            }
+        }
     }
     const t = t_val orelse return false;
-    const v1 = v1_val orelse return false;
+    if (t.len == 0) return false;
+
     const signed = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ t, payload });
     defer allocator.free(signed);
     const expect = try util.hmacSha256Hex(allocator, secret, signed);
     defer allocator.free(expect);
-    return std.ascii.eqlIgnoreCase(expect, v1);
+    if (expect.len != 64) return false;
+
+    var expect_arr: [64]u8 = undefined;
+    @memcpy(&expect_arr, expect[0..64]);
+
+    var matched = false;
+    var iter = std.mem.splitScalar(u8, hdr, ',');
+    while (iter.next()) |raw_part| {
+        const part = std.mem.trim(u8, raw_part, " \t");
+        if (!std.mem.startsWith(u8, part, "v1=")) continue;
+        const v1 = part[3..];
+        if (v1.len != 64) continue;
+        var v1_lower: [64]u8 = undefined;
+        for (v1, 0..) |ch, idx| v1_lower[idx] = std.ascii.toLower(ch);
+        if (std.crypto.timing_safe.eql([64]u8, expect_arr, v1_lower)) {
+            matched = true;
+        }
+    }
+    return matched;
 }

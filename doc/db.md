@@ -242,3 +242,24 @@ Response shortcuts and lookups:
   throws `error.NotFound`, which `http_error` maps to a `404` envelope; the
   generated `show`/`delete` handlers use it (and `delete` now `deinit`s the
   fetched instance).
+
+---
+
+## Security & Performance Hardening
+
+The `src/db/` SQL layer ships with the following production defaults and safety invariants:
+
+### Security & Memory Safety
+- **PostgreSQL conninfo escaping (`appendLibpqParam`)**: `host`, `dbname`, `user`, `password`, and `unix_socket` are always single-quoted with `\` and `'` escaped per libpq rules, preventing spaces/quotes in credentials from injecting libpq parameters (such as `sslmode=disable`). Credential buffers are zeroed (`@memset(..., 0)`) on every exit path (including MySQL `connect` errors).
+- **PostgreSQL `DEALLOCATE` identifier quoting (`buildDeallocateSql`)**: Statement names double embedded `"` and emit a guaranteed NUL-terminated sentinel slice (`[:0]u8`) before calling `PQexec`.
+- **PostgreSQL `queryIter`**: Dispatches async `PQsendQueryParams` before `PQsetSingleRowMode` + `PQgetResult` (per libpq's state machine contract).
+- **SQLite binary/NUL fidelity & iterator safety**: `readSqliteCell` uses `sqlite3_column_bytes` instead of `strlen` so TEXT containing embedded `\x00` bytes is never silently truncated. `queryIter` binds text/blob parameters with `SQLITE_TRANSIENT`, allowing callers to free temporary parameter buffers before stepping the iterator.
+- **Zero-UB error paths**: Driver column/cell `errdefer` cleanups track `filled_cols` / `filled_cells` so mid-row OOM never frees uninitialized memory. Fixed path/credential buffers use `bufPrintSentinel` to avoid 1-byte off-by-one overflow.
+- **Safe pagination & `QueryBuilder.count()`**: `Model.paginate` and `QueryBuilder.page` clamp `page < 1` / `size == 0` to `1` and guard `(page - 1) * size` against integer overflow (`error.InvalidPagination` instead of `assert` panic DoS). `QueryBuilder.count()` strictly omits `ORDER BY` / `LIMIT` / `OFFSET`.
+- **Thread-safe `ConnectionPool.keepAlive()` & `discard()`**: `keepAlive` pops one idle connection at a time (exclusive ownership) before pinging outside the pool mutex, eliminating concurrent handle use and UAF races with `acquire()`. Failed transaction rollbacks call `pool.discard(conn)` instead of returning a dirty session to `available`.
+
+### Performance Defaults
+- **SQLite per-connection Prepared Statement LRU cache**: `SQLiteDB` caches up to 64 compiled `*sqlite3_stmt` handles per connection (`stmt_cache_cap`), resetting & clearing bindings on release (`sqlite3_reset` + `sqlite3_clear_bindings`) so hot `execParams` / `queryParams` / `execMany` calls skip repeated SQL parsing & planning. WAL mode also sets `PRAGMA synchronous=NORMAL`, `PRAGMA temp_store=MEMORY`, and `PRAGMA cache_size=-16000`.
+- **Hot-connection checkout (`ConnectionPool.idle_ping_threshold_ms`)**: Defaults to `30_000` ms. Connections returned within the threshold skip `ping()` on `acquire()`, eliminating an extra network RTT per checkout on MySQL/PostgreSQL pools (set to `0` to force per-acquire pings). `release()` wakes a single waiter (`cond.signal`) when `waiters > 0`, and `reaperLoop()` sleeps the full configured interval instead of pinging every second.
+- **Low-allocation ORM & ResultSet**: `Model` CRUD uses comptime `?` SQL literals compatible across SQLite, MySQL, and PostgreSQL (zero per-call SQL heap formatting). `ResultSet.name_index` is built lazily only when `getCurrentRowMap()` is called on tables with `> 4` columns. PostgreSQL `translatePlaceholders` uses a stack buffer and `buildParams` allocates each formatted parameter once with `allocPrintSentinel`.
+

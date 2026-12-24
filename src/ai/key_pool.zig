@@ -283,7 +283,7 @@ pub const KeyPool = struct {
         if (a.index >= self.slots.len) return;
         self.mutex.lock(self.io) catch return;
         defer self.mutex.unlock(self.io);
-        const until = time_util.nowMillis() + ms;
+        const until = time_util.nowMillis() +| ms;
         self.slots[a.index].cooldown_until_ms = @max(self.slots[a.index].cooldown_until_ms, until);
         if (self.cooldown_store) |store| {
             store.setUntil(self.slots[a.index].id, until);

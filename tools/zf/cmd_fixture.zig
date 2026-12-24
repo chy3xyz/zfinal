@@ -20,6 +20,7 @@ pub fn handleFixture(allocator: std.mem.Allocator, table: []const u8, count: usi
     const db_path = "zf.db";
     const rc = sqlite_c.sqlite3_open(db_path.ptr, &db);
     if (rc != sqlite_c.SQLITE_OK) {
+        if (db) |d| _ = sqlite_c.sqlite3_close(d);
         std.debug.print("Failed to open database: {s}\n", .{db_path});
         return;
     }
@@ -63,32 +64,44 @@ fn readTableSchema(allocator: std.mem.Allocator, db: ?*sqlite_c.sqlite3, table: 
 
 fn readTableColumns(allocator: std.mem.Allocator, db: ?*sqlite_c.sqlite3, table: []const u8) ![]TableColumn {
     // PRAGMA table_info('table') returns cid|name|type|notnull|dflt|pk
-    const pragma = "PRAGMA table_info(";
     var sql_buf: std.ArrayList(u8) = .empty;
     defer sql_buf.deinit(allocator);
-    try sql_buf.appendSlice(allocator, pragma);
-    try sql_buf.append(allocator, '\'');
-    try sql_buf.appendSlice(allocator, table);
-    try sql_buf.appendSlice(allocator, "\');");
+    try sql_buf.appendSlice(allocator, "PRAGMA table_info('");
+    for (table) |ch| {
+        if (ch == '\'') try sql_buf.append(allocator, '\'');
+        try sql_buf.append(allocator, ch);
+    }
+    try sql_buf.appendSlice(allocator, "');");
 
     var stmt: ?*sqlite_c.sqlite3_stmt = null;
-    if (sqlite_c.sqlite3_prepare_v2(db, sql_buf.items.ptr, -1, &stmt, null) != sqlite_c.SQLITE_OK) {
+    if (sqlite_c.sqlite3_prepare_v2(db, sql_buf.items.ptr, @intCast(sql_buf.items.len), &stmt, null) != sqlite_c.SQLITE_OK) {
         return &[_]TableColumn{};
     }
     defer _ = sqlite_c.sqlite3_finalize(stmt);
 
     var cols: std.ArrayList(TableColumn) = .empty;
-    defer cols.deinit(allocator);
+    errdefer {
+        for (cols.items) |col| {
+            allocator.free(col.name);
+            allocator.free(col.type);
+        }
+        cols.deinit(allocator);
+    }
     while (sqlite_c.sqlite3_step(stmt) == sqlite_c.SQLITE_ROW) {
         const name_src = sqlite_c.sqlite3_column_text(stmt, 1) orelse continue;
         const type_src = sqlite_c.sqlite3_column_text(stmt, 2);
         const type_str = if (type_src) |t| std.mem.sliceTo(t, 0) else "";
         const pk = sqlite_c.sqlite3_column_int(stmt, 5);
         const name = try allocator.dupe(u8, std.mem.sliceTo(name_src, 0));
+        errdefer allocator.free(name);
         const ctype = try allocator.dupe(u8, type_str);
+        errdefer allocator.free(ctype);
         try cols.append(allocator, .{ .name = name, .type = ctype, .pk = pk != 0 });
     }
-    if (cols.items.len == 0) return &[_]TableColumn{};
+    if (cols.items.len == 0) {
+        cols.deinit(allocator);
+        return &[_]TableColumn{};
+    }
     return cols.toOwnedSlice(allocator);
 }
 
@@ -177,7 +190,7 @@ fn generateFixtureJson(allocator: std.mem.Allocator, table: []const u8, cols: []
             try output.appendSlice(allocator, "\"");
             try output.appendSlice(allocator, c.name);
             try output.appendSlice(allocator, "\":");
-            const value = try generateValue(allocator, c.name, c.type, row_idx, &prng);
+            const value = try generateJsonValue(allocator, c.name, c.type, row_idx, &prng);
             defer allocator.free(value);
             try output.appendSlice(allocator, value);
             first = false;
@@ -191,7 +204,25 @@ fn generateFixtureJson(allocator: std.mem.Allocator, table: []const u8, cols: []
     std.debug.print("{s}", .{output.items});
 }
 
-/// Generate a fake value based on column name/type. Returns SQL literal or JSON value.
+/// Convert SQL literal from `generateValue` to a valid JSON value.
+fn generateJsonValue(allocator: std.mem.Allocator, col_name: []const u8, col_type: []const u8, row_idx: usize, prng: *u64) ![]u8 {
+    const sql_val = try generateValue(allocator, col_name, col_type, row_idx, prng);
+    defer allocator.free(sql_val);
+
+    if (std.mem.eql(u8, sql_val, "DATETIME('now')")) {
+        return allocator.dupe(u8, "\"2026-01-01T00:00:00Z\"");
+    }
+    if (std.mem.eql(u8, sql_val, "X''")) {
+        return allocator.dupe(u8, "\"\"");
+    }
+    if (sql_val.len >= 2 and sql_val[0] == '\'' and sql_val[sql_val.len - 1] == '\'') {
+        const inner = sql_val[1 .. sql_val.len - 1];
+        return std.fmt.allocPrint(allocator, "\"{s}\"", .{inner});
+    }
+    return allocator.dupe(u8, sql_val);
+}
+
+/// Generate a fake value based on column name/type. Returns SQL literal.
 fn generateValue(allocator: std.mem.Allocator, col_name: []const u8, col_type: []const u8, row_idx: usize, prng: *u64) ![]u8 {
     const lower_name = try allocator.alloc(u8, col_name.len);
     defer allocator.free(lower_name);

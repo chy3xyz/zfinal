@@ -607,7 +607,13 @@ pub const McpClient = struct {
             if (id_val) |ivid| {
                 const got: i64 = switch (ivid) {
                     .integer => |i| i,
-                    .float => |f| @intFromFloat(f),
+                    .float => |f| blk: {
+                        if (!std.math.isFinite(f) or f < -9007199254740992.0 or f > 9007199254740992.0) {
+                            self.allocator.free(msg);
+                            continue;
+                        }
+                        break :blk @intFromFloat(f);
+                    },
                     else => {
                         self.allocator.free(msg);
                         continue;
@@ -681,13 +687,17 @@ const StdioTransport = struct {
         return n;
     }
 
+    fn consumeCarry(self: *StdioTransport, n: usize) void {
+        const remain_len = self.carry.items.len - n;
+        if (remain_len > 0) {
+            std.mem.copyForwards(u8, self.carry.items[0..remain_len], self.carry.items[n..]);
+        }
+        self.carry.shrinkRetainingCapacity(remain_len);
+    }
+
     fn takePrefix(self: *StdioTransport, allocator: std.mem.Allocator, len: usize) ![]u8 {
         const out = try allocator.dupe(u8, self.carry.items[0..len]);
-        const remain = self.carry.items[len..];
-        const keep = try self.allocator.dupe(u8, remain);
-        self.carry.clearRetainingCapacity();
-        try self.carry.appendSlice(self.allocator, keep);
-        self.allocator.free(keep);
+        self.consumeCarry(len);
         return out;
     }
 
@@ -696,24 +706,20 @@ const StdioTransport = struct {
 
         while (true) {
             // Content-Length only when header is at the start of the buffer (not mid-JSON).
-            if (std.mem.startsWith(u8, self.carry.items, "Content-Length:") or
-                std.mem.startsWith(u8, self.carry.items, "content-length:"))
+            if (self.carry.items.len >= "Content-Length:".len and
+                std.ascii.eqlIgnoreCase(self.carry.items[0.."Content-Length:".len], "Content-Length:"))
             {
                 if (std.mem.indexOf(u8, self.carry.items, "\r\n\r\n")) |hdr_end_rel| {
                     const hdr_end = hdr_end_rel + 4;
                     const hdr = self.carry.items[0..hdr_end];
                     if (parseContentLength(hdr)) |body_len| {
-                        while (self.carry.items.len < hdr_end + body_len) {
+                        const total = std.math.add(usize, hdr_end, body_len) catch return error.InvalidResponse;
+                        while (self.carry.items.len < total) {
                             if (try self.readMore() == 0) return error.TransportClosed;
                         }
                         self.framing = .content_length;
-                        const body = try allocator.dupe(u8, self.carry.items[hdr_end .. hdr_end + body_len]);
-                        errdefer allocator.free(body);
-                        const remain = self.carry.items[hdr_end + body_len ..];
-                        const keep = try self.allocator.dupe(u8, remain);
-                        self.carry.clearRetainingCapacity();
-                        try self.carry.appendSlice(self.allocator, keep);
-                        self.allocator.free(keep);
+                        const body = try allocator.dupe(u8, self.carry.items[hdr_end..total]);
+                        self.consumeCarry(total);
                         return body;
                     }
                     // Malformed header: fall through to NDJSON
@@ -730,11 +736,7 @@ const StdioTransport = struct {
                 var end = nl;
                 if (end > 0 and self.carry.items[end - 1] == '\r') end -= 1;
                 const line = try allocator.dupe(u8, self.carry.items[0..end]);
-                const remain = self.carry.items[nl + 1 ..];
-                const keep = try self.allocator.dupe(u8, remain);
-                self.carry.clearRetainingCapacity();
-                try self.carry.appendSlice(self.allocator, keep);
-                self.allocator.free(keep);
+                self.consumeCarry(nl + 1);
                 if (line.len == 0) {
                     allocator.free(line);
                     continue;
@@ -765,14 +767,20 @@ const StdioTransport = struct {
 };
 
 pub fn parseContentLength(hdr: []const u8) ?usize {
-    const key = "Content-Length:";
-    const idx = std.mem.indexOf(u8, hdr, key) orelse return null;
+    const key = "content-length:";
+    var pos: usize = 0;
+    const idx: usize = while (pos + key.len <= hdr.len) : (pos += 1) {
+        if (std.ascii.eqlIgnoreCase(hdr[pos .. pos + key.len], key)) break pos;
+    } else return null;
+
     var i = idx + key.len;
     while (i < hdr.len and (hdr[i] == ' ' or hdr[i] == '\t')) : (i += 1) {}
-    var n: usize = 0;
-    while (i < hdr.len and hdr[i] >= '0' and hdr[i] <= '9') : (i += 1) {
-        n = n * 10 + (hdr[i] - '0');
-    }
+    const start = i;
+    while (i < hdr.len and hdr[i] >= '0' and hdr[i] <= '9') : (i += 1) {}
+    if (i == start) return null;
+    const n = std.fmt.parseInt(usize, hdr[start..i], 10) catch return null;
+    // Cap MCP frame size to 64 MiB to avoid OOM from corrupt/malicious headers.
+    if (n > 64 * 1024 * 1024) return null;
     return n;
 }
 
@@ -798,6 +806,15 @@ fn appendJsonString(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []
             '"' => try buf.appendSlice(allocator, "\\\""),
             '\\' => try buf.appendSlice(allocator, "\\\\"),
             '\n' => try buf.appendSlice(allocator, "\\n"),
+            '\r' => try buf.appendSlice(allocator, "\\r"),
+            '\t' => try buf.appendSlice(allocator, "\\t"),
+            0x08 => try buf.appendSlice(allocator, "\\b"),
+            0x0c => try buf.appendSlice(allocator, "\\f"),
+            0x00...0x07, 0x0b, 0x0e...0x1f => {
+                var esc: [6]u8 = undefined;
+                const hex = std.fmt.bufPrint(&esc, "\\u{x:0>4}", .{c}) catch unreachable;
+                try buf.appendSlice(allocator, hex);
+            },
             else => try buf.append(allocator, c),
         }
     }
@@ -846,8 +863,12 @@ fn cloneJson(allocator: std.mem.Allocator, v: std.json.Value) !std.json.Value {
         .string => |s| .{ .string = try allocator.dupe(u8, s) },
         .array => |arr| blk: {
             var out = std.json.Array.init(allocator);
-            errdefer out.deinit();
-            for (arr.items) |item| try out.append(try cloneJson(allocator, item));
+            errdefer freeJson(allocator, .{ .array = out });
+            for (arr.items) |item| {
+                const cloned = try cloneJson(allocator, item);
+                errdefer freeJson(allocator, cloned);
+                try out.append(cloned);
+            }
             break :blk .{ .array = out };
         },
         .object => |obj| blk: {
@@ -855,7 +876,11 @@ fn cloneJson(allocator: std.mem.Allocator, v: std.json.Value) !std.json.Value {
             errdefer freeJson(allocator, .{ .object = out });
             var it = obj.iterator();
             while (it.next()) |e| {
-                try out.put(allocator, try allocator.dupe(u8, e.key_ptr.*), try cloneJson(allocator, e.value_ptr.*));
+                const k = try allocator.dupe(u8, e.key_ptr.*);
+                errdefer allocator.free(k);
+                const val = try cloneJson(allocator, e.value_ptr.*);
+                errdefer freeJson(allocator, val);
+                try out.put(allocator, k, val);
             }
             break :blk .{ .object = out };
         },
@@ -931,6 +956,9 @@ test "McpClient initialize listTools callTool skips notification" {
 
 test "parseContentLength" {
     try std.testing.expectEqual(@as(?usize, 12), parseContentLength("Content-Length: 12\r\n\r\n"));
+    try std.testing.expectEqual(@as(?usize, 42), parseContentLength("content-length: 42\r\n\r\n"));
+    try std.testing.expectEqual(@as(?usize, null), parseContentLength("Content-Length: \r\n\r\n"));
+    try std.testing.expectEqual(@as(?usize, null), parseContentLength("Content-Length: 99999999999999999999999\r\n\r\n"));
 }
 
 test "McpClient resources and prompts" {

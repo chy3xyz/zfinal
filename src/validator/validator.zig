@@ -33,8 +33,15 @@ pub const Validator = struct {
 
     /// Add a validation error
     fn addError(self: *Validator, field: []const u8, message: []const u8) !void {
-        const field_copy = try self.allocator.dupe(u8, field);
         const message_copy = try self.allocator.dupe(u8, message);
+        errdefer self.allocator.free(message_copy);
+        if (self.errors.getPtr(field)) |existing| {
+            self.allocator.free(existing.*);
+            existing.* = message_copy;
+            return;
+        }
+        const field_copy = try self.allocator.dupe(u8, field);
+        errdefer self.allocator.free(field_copy);
         try self.errors.put(field_copy, message_copy);
     }
 
@@ -124,8 +131,8 @@ pub const Validator = struct {
         if (value == null or other_value == null) return;
 
         if (!std.mem.eql(u8, value.?, other_value.?)) {
-            var buf: [128]u8 = undefined;
-            const msg = try std.fmt.bufPrint(&buf, "Must match {s}", .{other_field});
+            const msg = try std.fmt.allocPrint(self.allocator, "Must match {s}", .{other_field});
+            defer self.allocator.free(msg);
             try self.addError(field, msg);
         }
     }
@@ -275,5 +282,8 @@ test "validator min length" {
     defer v.deinit();
 
     try v.validateMinLength("password", "123", 6);
+    // Repeated error on the same field must replace without leaking old key/value.
+    try v.validateNumeric("password", "abc");
     try std.testing.expect(v.hasErrors());
+    try std.testing.expectEqual(@as(usize, 1), v.errors.count());
 }

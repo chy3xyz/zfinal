@@ -47,8 +47,9 @@ pub fn list(ctx: *zfinal.Context) !void {
     var f: ListFilters = .{};
     try ctx.bindQuery(&f);
     if (f.page) |p| {
-        const size: usize = @intCast(@min(f.size orelse 20, 100));
-        var page = try service.paginateByOrg(st.db, ctx.allocator, org_id, f.q, @intCast(p), size);
+        const page_num: usize = @intCast(@max(p, 1));
+        const size: usize = @intCast(std.math.clamp(f.size orelse 20, 1, 100));
+        var page = try service.paginateByOrg(st.db, ctx.allocator, org_id, f.q, page_num, size);
         defer {
             for (page.list) |*it| it.deinit(ctx.allocator);
             page.deinit();

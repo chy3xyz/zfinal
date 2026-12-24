@@ -7,10 +7,14 @@ fn getDb() *zfinal.DB {
     return State.global_state.?.db;
 }
 
-fn sendJson(ctx: *zfinal.Context, json_str: []const u8) !void {
-    ctx.res_status = .ok;
+fn sendJsonWithStatus(ctx: *zfinal.Context, status: std.http.Status, json_str: []const u8) !void {
+    ctx.res_status = status;
     try ctx.setHeader("Content-Type", "application/json");
     try ctx.renderText(json_str);
+}
+
+fn sendJson(ctx: *zfinal.Context, json_str: []const u8) !void {
+    try sendJsonWithStatus(ctx, .ok, json_str);
 }
 
 fn sendError(ctx: *zfinal.Context, status: std.http.Status, error_msg: []const u8, code: u32) !void {
@@ -18,13 +22,15 @@ fn sendError(ctx: *zfinal.Context, status: std.http.Status, error_msg: []const u
     ctx.res_status = status;
     var output = std.ArrayList(u8).empty;
     defer output.deinit(ctx.allocator);
-    try output.print(ctx.allocator, "{{\"error\":\"{s}\",\"code\":{d}}}", .{ error_msg, code });
+    try output.appendSlice(ctx.allocator, "{\"error\":\"");
+    try util.appendJsonEscaped(ctx.allocator, &output, error_msg);
+    try output.print(ctx.allocator, "\",\"code\":{d}}}", .{code});
     try ctx.setHeader("Content-Type", "application/json");
     try ctx.renderText(output.items);
 }
 
 fn isValidCollectionName(name: []const u8) bool {
-    return util.isValidIdentifier(name);
+    return util.isValidCollectionName(name);
 }
 
 pub fn list(ctx: *zfinal.Context) !void {
@@ -33,9 +39,9 @@ pub fn list(ctx: *zfinal.Context) !void {
 
     const db = getDb();
 
-    const page = try ctx.getParaToIntDefault("page", 1);
-    const per_page = try ctx.getParaToIntDefault("per_page", 20);
-    const offset_val = (page - 1) * per_page;
+    const page: i64 = @max(try ctx.getParaToIntDefault("page", 1), 1);
+    const per_page: i64 = std.math.clamp(try ctx.getParaToIntDefault("per_page", 20), 1, 200);
+    const offset_val: i64 = (page - 1) * per_page;
 
     const sql = try std.fmt.allocPrintSentinel(ctx.allocator, "SELECT * FROM {s} ORDER BY created_at DESC LIMIT {d} OFFSET {d}", .{ collection_name, per_page, offset_val }, 0);
     defer ctx.allocator.free(sql);
@@ -57,9 +63,13 @@ pub fn list(ctx: *zfinal.Context) !void {
         for (rs.columns) |col_name| {
             if (!first_col) try output.appendSlice(ctx.allocator, ",");
             first_col = false;
-            try output.print(ctx.allocator, "\"{s}\":", .{col_name});
+            try output.append(ctx.allocator, '"');
+            try util.appendJsonEscaped(ctx.allocator, &output, col_name);
+            try output.appendSlice(ctx.allocator, "\":");
             if (row.get(col_name)) |val| {
-                try output.print(ctx.allocator, "\"{s}\"", .{val});
+                try output.append(ctx.allocator, '"');
+                try util.appendJsonEscaped(ctx.allocator, &output, val);
+                try output.append(ctx.allocator, '"');
             } else {
                 try output.appendSlice(ctx.allocator, "null");
             }
@@ -96,9 +106,13 @@ pub fn get(ctx: *zfinal.Context) !void {
     for (rs.columns) |col_name| {
         if (!first) try output.appendSlice(ctx.allocator, ",");
         first = false;
-        try output.print(ctx.allocator, "\"{s}\":", .{col_name});
+        try output.append(ctx.allocator, '"');
+        try util.appendJsonEscaped(ctx.allocator, &output, col_name);
+        try output.appendSlice(ctx.allocator, "\":");
         if (row.get(col_name)) |val| {
-            try output.print(ctx.allocator, "\"{s}\"", .{val});
+            try output.append(ctx.allocator, '"');
+            try util.appendJsonEscaped(ctx.allocator, &output, val);
+            try output.append(ctx.allocator, '"');
         } else {
             try output.appendSlice(ctx.allocator, "null");
         }
@@ -145,7 +159,10 @@ pub fn create(ctx: *zfinal.Context) !void {
     var it = parsed.value.object.iterator();
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
-        if (!isValidCollectionName(key)) continue;
+        if (!util.isValidIdentifier(key) or
+            std.mem.eql(u8, key, "id") or
+            std.mem.eql(u8, key, "created_at") or
+            std.mem.eql(u8, key, "updated_at")) continue;
 
         try fields_query.print(ctx.allocator, ", {s}", .{key});
 
@@ -189,11 +206,12 @@ pub fn create(ctx: *zfinal.Context) !void {
         return sendError(ctx, .internal_server_error, "Failed to create record", 500);
     };
 
-    ctx.res_status = .created;
     var output = std.ArrayList(u8).empty;
     defer output.deinit(ctx.allocator);
-    try output.print(ctx.allocator, "{{\"id\":\"{s}\",\"message\":\"Record created successfully\"}}", .{new_id});
-    try sendJson(ctx, output.items);
+    try output.appendSlice(ctx.allocator, "{\"id\":\"");
+    try util.appendJsonEscaped(ctx.allocator, &output, new_id);
+    try output.appendSlice(ctx.allocator, "\",\"message\":\"Record created successfully\"}");
+    try sendJsonWithStatus(ctx, .created, output.items);
 }
 
 pub fn update(ctx: *zfinal.Context) !void {
@@ -227,7 +245,10 @@ pub fn update(ctx: *zfinal.Context) !void {
     var it = parsed.value.object.iterator();
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
-        if (!isValidCollectionName(key) or std.mem.eql(u8, key, "id")) continue;
+        if (!util.isValidIdentifier(key) or
+            std.mem.eql(u8, key, "id") or
+            std.mem.eql(u8, key, "created_at") or
+            std.mem.eql(u8, key, "updated_at")) continue;
 
         try set_query.print(ctx.allocator, ", {s} = ", .{key});
 
@@ -271,10 +292,11 @@ pub fn update(ctx: *zfinal.Context) !void {
         return sendError(ctx, .internal_server_error, "Failed to update record", 500);
     };
 
-    ctx.res_status = .ok;
     var output = std.ArrayList(u8).empty;
     defer output.deinit(ctx.allocator);
-    try output.print(ctx.allocator, "{{\"id\":\"{s}\",\"message\":\"Record updated successfully\"}}", .{id});
+    try output.appendSlice(ctx.allocator, "{\"id\":\"");
+    try util.appendJsonEscaped(ctx.allocator, &output, id);
+    try output.appendSlice(ctx.allocator, "\",\"message\":\"Record updated successfully\"}");
     try sendJson(ctx, output.items);
 }
 
@@ -289,9 +311,10 @@ pub fn delete(ctx: *zfinal.Context) !void {
     defer ctx.allocator.free(sql);
     try db.execParams(sql, &.{.{ .text = id }});
 
-    ctx.res_status = .ok;
     var output = std.ArrayList(u8).empty;
     defer output.deinit(ctx.allocator);
-    try output.print(ctx.allocator, "{{\"id\":\"{s}\",\"message\":\"Record deleted\"}}", .{id});
+    try output.appendSlice(ctx.allocator, "{\"id\":\"");
+    try util.appendJsonEscaped(ctx.allocator, &output, id);
+    try output.appendSlice(ctx.allocator, "\",\"message\":\"Record deleted\"}");
     try sendJson(ctx, output.items);
 }

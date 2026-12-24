@@ -55,6 +55,9 @@ pub const WorkflowJournal = struct {
     }
 
     pub fn pathFor(self: *const WorkflowJournal, allocator: std.mem.Allocator, run_id: []const u8) ![]u8 {
+        if (run_id.len == 0 or std.mem.eql(u8, run_id, ".") or std.mem.eql(u8, run_id, "..")) {
+            return error.InvalidRunId;
+        }
         for (run_id) |c| {
             if (c == '/' or c == '\\' or c == 0) return error.InvalidRunId;
         }
@@ -221,6 +224,11 @@ test "WorkflowJournal append and loadLines roundtrip" {
 
     var journal = try WorkflowJournal.init(allocator, std.testing.io, dir);
     defer journal.deinit();
+
+    try std.testing.expectError(error.InvalidRunId, journal.pathFor(allocator, ""));
+    try std.testing.expectError(error.InvalidRunId, journal.pathFor(allocator, "."));
+    try std.testing.expectError(error.InvalidRunId, journal.pathFor(allocator, ".."));
+    try std.testing.expectError(error.InvalidRunId, journal.pathFor(allocator, "../escape"));
 
     try journal.append("run-1", .{ .name = "a", .status = "completed", .output = "ok" });
     try journal.append("run-1", .{

@@ -20,6 +20,7 @@ pub const ArrayKit = struct {
 
     /// 反转数组
     pub fn reverse(comptime T: type, array: []T) void {
+        if (array.len < 2) return;
         var i: usize = 0;
         var j: usize = array.len - 1;
         while (i < j) {
@@ -50,17 +51,17 @@ pub const ArrayKit = struct {
     }
 
     /// 过滤数组
-    pub fn filter(comptime T: type, _allocator: std.mem.Allocator, array: []const T, predicate: *const fn (T) bool) ![]T {
+    pub fn filter(comptime T: type, allocator: std.mem.Allocator, array: []const T, predicate: *const fn (T) bool) ![]T {
         var result = std.ArrayList(T).empty;
-        defer result.deinit(_allocator);
+        defer result.deinit(allocator);
 
         for (array) |item| {
             if (predicate(item)) {
-                try result.append(item);
+                try result.append(allocator, item);
             }
         }
 
-        return result.toOwnedSlice();
+        return result.toOwnedSlice(allocator);
     }
 
     /// 映射数组
@@ -119,4 +120,15 @@ test "ArrayKit find in slice" {
     const arr = [_]i32{ 1, 2, 3, 4, 5 };
     try std.testing.expect(ArrayKit.contains(i32, arr[0..], 3));
     try std.testing.expect(!ArrayKit.contains(i32, arr[0..], 99));
+
+    var empty = [_]i32{};
+    ArrayKit.reverse(i32, &empty);
+
+    const evens = try ArrayKit.filter(i32, std.testing.allocator, &arr, struct {
+        fn isEven(x: i32) bool {
+            return @mod(x, 2) == 0;
+        }
+    }.isEven);
+    defer std.testing.allocator.free(evens);
+    try std.testing.expectEqualSlices(i32, &.{ 2, 4 }, evens);
 }

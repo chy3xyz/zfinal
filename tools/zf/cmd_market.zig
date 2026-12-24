@@ -110,11 +110,11 @@ fn fetchCatalog(allocator: std.mem.Allocator, url: []const u8, body: *std.ArrayL
     defer client.deinit();
     const response_buf = try allocator.alloc(u8, 8 * 1024 * 1024);
     defer allocator.free(response_buf);
-    const response_writer = std.Io.Writer.fixed(response_buf);
+    var response_writer = std.Io.Writer.fixed(response_buf);
     const result = client.fetch(.{
         .location = .{ .url = url },
         .method = .GET,
-        .response_writer = @constCast(&response_writer),
+        .response_writer = &response_writer,
     }) catch |err| {
         std.debug.print("   (network error: {t})\n", .{err});
         return error.FetchFailed;
@@ -145,12 +145,18 @@ pub fn handleInstall(allocator: std.mem.Allocator, catalog_path: ?[]const u8, id
         std.debug.print("❌ module '{s}' has no remote artifact (url missing)\n", .{id});
         return error.NoRemoteArtifact;
     };
-    const kind = entry.object.get("kind").?.string;
-    const path = entry.object.get("path").?.string;
+    const kind = market_util.jsonStrField(entry, "kind") orelse return error.MalformedCatalog;
+    const path = market_util.jsonStrField(entry, "path") orelse return error.MalformedCatalog;
+    if (!market_util.isSafeRelativePath(path)) {
+        std.debug.print("❌ unsafe module path in catalog: {s}\n", .{path});
+        return error.InvalidModulePath;
+    }
 
     var dest_owned: []u8 = undefined;
     if (std.mem.eql(u8, kind, "plugin")) {
-        dest_owned = try std.fmt.allocPrint(allocator, "src/plugin/{s}", .{market_util.basenameOf(path)});
+        const base = market_util.basenameOf(path);
+        if (!market_util.isSafeRelativePath(base)) return error.InvalidModulePath;
+        dest_owned = try std.fmt.allocPrint(allocator, "src/plugin/{s}", .{base});
     } else {
         dest_owned = try market_util.installDestFor(allocator, id, kind, opts.explicit_dir);
     }
@@ -224,11 +230,16 @@ pub fn handleInstall(allocator: std.mem.Allocator, catalog_path: ?[]const u8, id
 /// prefix directory when present (GitHub archives are `<repo>-<tag>/...`).
 /// Returns a caller-owned path.
 fn moduleSrcIn(allocator: std.mem.Allocator, dir: std.Io.Dir, path: []const u8) ![]u8 {
+    if (!market_util.isSafeRelativePath(path)) return error.InvalidModulePath;
     var it = dir.iterate();
-    var prefix: ?[]const u8 = null;
+    var prefix: ?[]u8 = null;
+    defer if (prefix) |p| allocator.free(p);
     while (try it.next(zf_shared.io)) |entry| {
-        if (entry.kind == .directory and prefix == null) {
-            prefix = entry.name;
+        if (entry.kind == .directory) {
+            if (market_util.isSafeRelativePath(entry.name)) {
+                prefix = try allocator.dupe(u8, entry.name);
+            }
+            break;
         }
     }
     if (prefix) |p| {
@@ -281,10 +292,10 @@ fn listOrSearch(allocator: std.mem.Allocator, path: ?[]const u8, query: ?[]const
     var n: usize = 0;
     for (modules.array.items) |item| {
         if (!market_util.matchQuery(item, query)) continue;
-        const id = item.object.get("id").?.string;
-        const name = item.object.get("name").?.string;
-        const kind = item.object.get("kind").?.string;
-        const summary = item.object.get("summary").?.string;
+        const id = market_util.jsonStrField(item, "id") orelse continue;
+        const name = market_util.jsonStrField(item, "name") orelse "";
+        const kind = market_util.jsonStrField(item, "kind") orelse "";
+        const summary = market_util.jsonStrField(item, "summary") orelse "";
         std.debug.print("{s: <40} [{s}] {s} — {s}\n", .{ id, kind, name, summary });
         n += 1;
     }
@@ -294,9 +305,11 @@ fn listOrSearch(allocator: std.mem.Allocator, path: ?[]const u8, query: ?[]const
 fn infoOne(allocator: std.mem.Allocator, path: ?[]const u8, id: []const u8, json_mode: bool) !void {
     var parsed = try loadCatalogSource(allocator, path);
     defer parsed.deinit();
+    if (parsed.value != .object) return;
     const modules = parsed.value.object.get("modules") orelse return;
+    if (modules != .array) return;
     for (modules.array.items) |item| {
-        const mid = item.object.get("id").?.string;
+        const mid = market_util.jsonStrField(item, "id") orelse continue;
         if (!std.mem.eql(u8, mid, id)) continue;
         if (json_mode) {
             var out = std.Io.Writer.Allocating.init(allocator);
@@ -309,19 +322,22 @@ fn infoOne(allocator: std.mem.Allocator, path: ?[]const u8, id: []const u8, json
             try stdout.writeStreamingAll(zf_shared.io, slice);
         } else {
             std.debug.print("id:          {s}\n", .{mid});
-            std.debug.print("name:        {s}\n", .{item.object.get("name").?.string});
-            std.debug.print("kind:        {s}\n", .{item.object.get("kind").?.string});
-            std.debug.print("path:        {s}\n", .{item.object.get("path").?.string});
-            std.debug.print("summary:     {s}\n", .{item.object.get("summary").?.string});
-            if (item.object.get("min_zfinal")) |v| std.debug.print("min_zfinal:  {s}\n", .{v.string});
-            if (item.object.get("doc")) |d| std.debug.print("doc:         {s}\n", .{d.string});
+            std.debug.print("name:        {s}\n", .{market_util.jsonStrField(item, "name") orelse ""});
+            std.debug.print("kind:        {s}\n", .{market_util.jsonStrField(item, "kind") orelse ""});
+            std.debug.print("path:        {s}\n", .{market_util.jsonStrField(item, "path") orelse ""});
+            std.debug.print("summary:     {s}\n", .{market_util.jsonStrField(item, "summary") orelse ""});
+            if (market_util.jsonStrField(item, "min_zfinal")) |v| std.debug.print("min_zfinal:  {s}\n", .{v});
+            if (market_util.jsonStrField(item, "doc")) |d| std.debug.print("doc:         {s}\n", .{d});
             if (item.object.get("tags")) |tags| {
-                std.debug.print("tags:        ", .{});
-                for (tags.array.items, 0..) |t, i| {
-                    if (i > 0) std.debug.print(", ", .{});
-                    std.debug.print("{s}", .{t.string});
+                if (tags == .array) {
+                    std.debug.print("tags:        ", .{});
+                    for (tags.array.items, 0..) |t, i| {
+                        if (t != .string) continue;
+                        if (i > 0) std.debug.print(", ", .{});
+                        std.debug.print("{s}", .{t.string});
+                    }
+                    std.debug.print("\n", .{});
                 }
-                std.debug.print("\n", .{});
             }
         }
         return;

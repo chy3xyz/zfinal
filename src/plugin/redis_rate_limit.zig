@@ -43,7 +43,8 @@ pub const RedisRateLimiter = struct {
             // stricter limiter, not a bypass.)
             self.client.expire(key, window_sec) catch {};
         }
-        return count <= @as(i64, @intCast(max_requests));
+        const max_i64: i64 = @intCast(@min(max_requests, @as(usize, @intCast(std.math.maxInt(i64)))));
+        return count <= max_i64;
     }
 };
 

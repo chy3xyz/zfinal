@@ -1419,9 +1419,11 @@ pub fn generateHandler(allocator: std.mem.Allocator, table: *const Table, deps_p
             \\    defer pool.release(db) catch {};
             \\    var f: service.Filters = .{};
             \\    try ctx.bindQuery(&f);
-            \\    const page = try ctx.getParaToLongDefault("page", 1);
-            \\    const size = try ctx.getParaToLongDefault("size", 20);
-            \\    try ctx.renderPage(try service.list(db, f, @intCast(page), @intCast(size), ctx.allocator), ctx.allocator);
+            \\    const raw_page = try ctx.getParaToLongDefault("page", 1);
+            \\    const raw_size = try ctx.getParaToLongDefault("size", 20);
+            \\    const page: usize = @intCast(@max(raw_page, 1));
+            \\    const size: usize = @intCast(@min(@max(raw_size, 1), 1000));
+            \\    try ctx.renderPage(try service.list(db, f, page, size, ctx.allocator), ctx.allocator);
             \\}
             \\
         );
@@ -1437,13 +1439,15 @@ pub fn generateHandler(allocator: std.mem.Allocator, table: *const Table, deps_p
             \\    try rateLimiter.handle(ctx);
             \\    const db = try pool.acquire();
             \\    defer pool.release(db) catch {};
-            \\    const page = try ctx.getParaToIntDefault("page", 1);
-            \\    const size = try ctx.getParaToIntDefault("size", 20);
+            \\    const raw_page = try ctx.getParaToIntDefault("page", 1);
+            \\    const raw_size = try ctx.getParaToIntDefault("size", 20);
+            \\    const page: usize = @intCast(@max(raw_page, 1));
+            \\    const size: usize = @intCast(@min(@max(raw_size, 1), 1000));
             \\    const q = ctx.getPara("q") orelse "";
             \\    const items = if (q.len > 0)
             \\        try service.search(db, q, ctx.allocator)
             \\    else
-            \\        try service.paginate(db, @intCast(page), @intCast(size), ctx.allocator);
+            \\        try service.paginate(db, page, size, ctx.allocator);
             \\    defer { for (items) |*it| it.deinit(ctx.allocator); ctx.allocator.free(items); }
             \\    const total = try service.count(db);
             \\    try ctx.renderJson(.{ .data = items, .total = total, .page = page, .size = size });

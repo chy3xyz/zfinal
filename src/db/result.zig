@@ -198,31 +198,29 @@ pub const ResultSet = struct {
     /// `columns_slice` is a non-owning view used for iteration.
     rows: std.ArrayList(Row),
     current_index: usize = 0,
-    /// Cached O(1) name→index map for RowMap lookups. Built once at
-    /// init time so the wide-table hot path (ORM scanning 30+ columns
-    /// by name on every row) doesn't pay the O(n²) linear scan.
+    /// Cached O(1) name→index map for RowMap lookups. Built lazily on the
+    /// first `getCurrentRowMap()` call when `columns.len > 4` so scalar and
+    /// narrow queries pay zero HashMap heap allocation.
     name_index: ?std.StringHashMap(usize) = null,
 
     pub fn init(allocator: std.mem.Allocator, columns: [][]const u8) ResultSet {
-        var rs = ResultSet{
+        return ResultSet{
             .allocator = allocator,
             .columns = columns,
             .rows = std.ArrayList(Row).empty,
         };
-        // Eagerly build the name→index map. For wide tables (30+
-        // columns) this turns the RowMap hot path from O(n) per cell
-        // into O(1). Cost: O(n) at init, paid once per query.
-        rs.name_index = std.StringHashMap(usize).init(allocator);
-        for (columns, 0..) |col, i| {
-            rs.name_index.?.put(col, i) catch {
-                // OOM building the index — leave it null and fall
-                // back to linear scan in RowMap.get.
-                rs.name_index.?.deinit();
-                rs.name_index = null;
-                break;
+    }
+
+    fn ensureNameIndex(self: *ResultSet) void {
+        if (self.name_index != null or self.columns.len <= 4) return;
+        var map = std.StringHashMap(usize).init(self.allocator);
+        for (self.columns, 0..) |col, i| {
+            map.put(col, i) catch {
+                map.deinit();
+                return;
             };
         }
-        return rs;
+        self.name_index = map;
     }
 
     pub fn deinit(self: *ResultSet) void {
@@ -354,6 +352,7 @@ pub const ResultSet = struct {
 
     /// Get current row as RowMap for easy column access by name
     pub fn getCurrentRowMap(self: *ResultSet) ?RowMap {
+        self.ensureNameIndex();
         const row = self.currentRowMut() orelse return null;
         return RowMap{
             .row = row,

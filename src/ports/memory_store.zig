@@ -1,9 +1,11 @@
 //! Process-local store adapter (L0–L2 / tests).
 const std = @import("std");
 const Store = @import("store.zig").Store;
+const io_instance = @import("../io_instance.zig");
 
 pub const MemoryStore = struct {
     map: std.StringHashMapUnmanaged([]u8) = .{},
+    mutex: std.Io.Mutex = .init,
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator) MemoryStore {
@@ -26,16 +28,24 @@ pub const MemoryStore = struct {
     fn putImpl(ptr: *anyopaque, allocator: std.mem.Allocator, key: []const u8, value: []const u8) anyerror!void {
         _ = allocator;
         const self: *MemoryStore = @ptrCast(@alignCast(ptr));
-        const gop = try self.map.getOrPut(self.allocator, key);
-        if (!gop.found_existing) {
-            gop.key_ptr.* = try self.allocator.dupe(u8, key);
-        } else {
-            self.allocator.free(gop.value_ptr.*);
+        self.mutex.lockUncancelable(io_instance.io);
+        defer self.mutex.unlock(io_instance.io);
+
+        const val_copy = try self.allocator.dupe(u8, value);
+        errdefer self.allocator.free(val_copy);
+        if (self.map.getPtr(key)) |existing| {
+            self.allocator.free(existing.*);
+            existing.* = val_copy;
+            return;
         }
-        gop.value_ptr.* = try self.allocator.dupe(u8, value);
+        const key_copy = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(key_copy);
+        try self.map.put(self.allocator, key_copy, val_copy);
     }
     fn getImpl(ptr: *anyopaque, allocator: std.mem.Allocator, key: []const u8) anyerror!?[]u8 {
         const self: *MemoryStore = @ptrCast(@alignCast(ptr));
+        self.mutex.lockUncancelable(io_instance.io);
+        defer self.mutex.unlock(io_instance.io);
         const v = self.map.get(key) orelse return null;
         return try allocator.dupe(u8, v);
     }

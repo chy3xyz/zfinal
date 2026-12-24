@@ -55,8 +55,8 @@ pub const RedisCooldownStore = struct {
             self.client.del(key) catch {};
             return;
         }
-        // SETEX needs seconds; round up so key outlives the cooldown.
-        const ttl_sec: u64 = @intCast(@divTrunc(remain_ms + 999, 1000));
+        // SETEX needs seconds; round up with saturating add so extreme until_ms cannot overflow i64.
+        const ttl_sec: u64 = @intCast(@divTrunc(remain_ms +| 999, 1000));
         self.client.setEx(key, val, @max(ttl_sec, 1)) catch {
             self.client.set(key, val) catch {};
         };

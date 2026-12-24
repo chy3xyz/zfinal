@@ -92,9 +92,9 @@ pub const ProviderRegistry = struct {
             if (result) |resp| return resp else |err| {
                 last_err = err;
                 if (isFailover(err)) {
-                    self.failovers += 1;
                     if (self.mutex.lock(self.io)) |_| {
                         defer self.mutex.unlock(self.io);
+                        self.failovers += 1;
                         spec.cooldown_until_ms = time_util.nowMillis() + 2_000;
                     } else |_| {}
                     continue;

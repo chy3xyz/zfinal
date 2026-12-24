@@ -52,6 +52,7 @@ pub fn freeValue(allocator: std.mem.Allocator, v: std.json.Value) void {
     var value = v;
     switch (value) {
         .string => |s| allocator.free(s),
+        .number_string => |s| allocator.free(s),
         .array => |*arr| {
             for (arr.items) |item| freeValue(allocator, item);
             arr.deinit();
@@ -159,6 +160,28 @@ pub const SkillRegistry = struct {
         return n;
     }
 
+    fn appendJsonEscaped(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), s: []const u8) !void {
+        try buf.append(allocator, '"');
+        for (s) |c| {
+            switch (c) {
+                '"' => try buf.appendSlice(allocator, "\\\""),
+                '\\' => try buf.appendSlice(allocator, "\\\\"),
+                '\n' => try buf.appendSlice(allocator, "\\n"),
+                '\r' => try buf.appendSlice(allocator, "\\r"),
+                '\t' => try buf.appendSlice(allocator, "\\t"),
+                0x08 => try buf.appendSlice(allocator, "\\b"),
+                0x0c => try buf.appendSlice(allocator, "\\f"),
+                0x00...0x07, 0x0b, 0x0e...0x1f => {
+                    var esc: [6]u8 = undefined;
+                    const hex = std.fmt.bufPrint(&esc, "\\u{x:0>4}", .{c}) catch unreachable;
+                    try buf.appendSlice(allocator, hex);
+                },
+                else => try buf.append(allocator, c),
+            }
+        }
+        try buf.append(allocator, '"');
+    }
+
     pub fn toOpenAiFunctionsAlloc(self: *Self, allocator: std.mem.Allocator) ![]u8 {
         self.mutex.lock(self.io) catch return error.RegistryLockFailed;
         defer self.mutex.unlock(self.io);
@@ -172,10 +195,19 @@ pub const SkillRegistry = struct {
             const t = entry.value_ptr;
             if (!first) try buf.append(allocator, ',');
             first = false;
-            try buf.print(allocator, "{{\"type\":\"function\",\"function\":{{\"name\":\"{s}\",\"description\":\"{s}\",\"parameters\":{{\"type\":\"object\",\"properties\":{{", .{ t.name, t.description });
+            try buf.appendSlice(allocator, "{\"type\":\"function\",\"function\":{\"name\":");
+            try appendJsonEscaped(allocator, &buf, t.name);
+            try buf.appendSlice(allocator, ",\"description\":");
+            try appendJsonEscaped(allocator, &buf, t.description);
+            try buf.appendSlice(allocator, ",\"parameters\":{\"type\":\"object\",\"properties\":{");
             for (t.parameters, 0..) |p, pi| {
                 if (pi > 0) try buf.append(allocator, ',');
-                try buf.print(allocator, "\"{s}\":{{\"type\":\"{s}\",\"description\":\"{s}\"}}", .{ p.name, @tagName(p.type), p.description });
+                try appendJsonEscaped(allocator, &buf, p.name);
+                try buf.appendSlice(allocator, ":{\"type\":\"");
+                try buf.appendSlice(allocator, @tagName(p.type));
+                try buf.appendSlice(allocator, "\",\"description\":");
+                try appendJsonEscaped(allocator, &buf, p.description);
+                try buf.append(allocator, '}');
             }
             try buf.appendSlice(allocator, "},\"required\":[");
             var req_first = true;
@@ -183,7 +215,7 @@ pub const SkillRegistry = struct {
                 if (p.required) {
                     if (!req_first) try buf.append(allocator, ',');
                     req_first = false;
-                    try buf.print(allocator, "\"{s}\"", .{p.name});
+                    try appendJsonEscaped(allocator, &buf, p.name);
                 }
             }
             try buf.appendSlice(allocator, "]}}}");
@@ -233,15 +265,18 @@ pub const SkillRegistry = struct {
             if (!ok) return error.ToolNotAllowed;
         }
 
-        self.mutex.lock(self.io) catch return error.RegistryLockFailed;
-        const tool = self.tools.get(name) orelse {
-            self.mutex.unlock(self.io);
-            return error.ToolNotFound;
+        const resolved = blk: {
+            self.mutex.lock(self.io) catch return error.RegistryLockFailed;
+            defer self.mutex.unlock(self.io);
+            const tool = self.tools.get(name) orelse return error.ToolNotFound;
+            try validateArgs(tool, args);
+            break :blk .{
+                .handler = tool.handler,
+                .budget = opts.timeout_ms orelse tool.timeout_ms,
+            };
         };
-        try validateArgs(tool, args);
-        const handler = tool.handler;
-        const budget = opts.timeout_ms orelse tool.timeout_ms;
-        self.mutex.unlock(self.io);
+        const handler = resolved.handler;
+        const budget = resolved.budget;
 
         const prev_deadline = ctx.deadline_ms;
         const prev_tool = ctx.active_tool_name;
@@ -252,18 +287,16 @@ pub const SkillRegistry = struct {
         ctx.active_tool_name = name;
         const started = time_util.nowMillis();
         if (budget) |ms| {
-            ctx.deadline_ms = started + @as(i64, @intCast(ms));
+            ctx.deadline_ms = started +| @as(i64, @intCast(@min(ms, @as(u64, @intCast(std.math.maxInt(i64))))));
         } else {
             ctx.deadline_ms = null;
         }
 
         const result = try handler(ctx, args);
+        errdefer freeValue(ctx.allocator, result);
         if (budget) |ms| {
             const elapsed: u64 = @intCast(@max(time_util.nowMillis() - started, 0));
-            if (elapsed > ms) {
-                freeValue(ctx.allocator, result);
-                return error.ToolTimeout;
-            }
+            if (elapsed > ms) return error.ToolTimeout;
         }
         try ctx.checkDeadline();
         return result;
@@ -327,8 +360,8 @@ test "SkillRegistry toOpenAiFunctionsAlloc is valid JSON" {
     });
     try reg.register(.{
         .name = "echo",
-        .description = "echo text",
-        .parameters = &.{.{ .name = "text", .type = .string, .description = "t", .required = true }},
+        .description = "echo \"quoted\"\ntext",
+        .parameters = &.{.{ .name = "text", .type = .string, .description = "line1\n\"line2\"", .required = true }},
         .handler = struct {
             fn h(_: *SkillContext, _: std.json.Value) anyerror!std.json.Value {
                 return .null;
@@ -341,4 +374,24 @@ test "SkillRegistry toOpenAiFunctionsAlloc is valid JSON" {
     defer parsed.deinit();
     try std.testing.expect(parsed.value == .array);
     try std.testing.expectEqual(@as(usize, 2), parsed.value.array.items.len);
+}
+
+test "SkillRegistry dispatch unlocks mutex on MissingToolArg (no deadlock)" {
+    const allocator = std.testing.allocator;
+    var reg = SkillRegistry.init(allocator, std.testing.io);
+    defer reg.deinit();
+    try reg.register(.{
+        .name = "need_arg",
+        .description = "requires x",
+        .parameters = &.{.{ .name = "x", .type = .string, .description = "x", .required = true }},
+        .handler = struct {
+            fn h(_: *SkillContext, _: std.json.Value) anyerror!std.json.Value {
+                return .null;
+            }
+        }.h,
+    });
+    var ctx = SkillContext{ .allocator = allocator };
+    try std.testing.expectError(error.MissingToolArg, reg.dispatch("need_arg", &ctx, .null));
+    // Must not deadlock after validation error.
+    try std.testing.expectEqual(@as(usize, 1), reg.count());
 }

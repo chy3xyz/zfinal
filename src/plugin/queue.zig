@@ -79,12 +79,16 @@ pub const QueueClient = struct {
         errdefer self.allocator.destroy(mb);
         mb.* = .{ .allocator = self.allocator };
 
-        const gop = try self.subs.getOrPut(subject);
-        if (!gop.found_existing) {
-            gop.key_ptr.* = try self.allocator.dupe(u8, subject);
-            gop.value_ptr.* = .empty;
+        if (self.subs.getPtr(subject)) |list| {
+            try list.append(self.allocator, mb);
+            return mb;
         }
-        try gop.value_ptr.append(self.allocator, mb);
+        const key_copy = try self.allocator.dupe(u8, subject);
+        errdefer self.allocator.free(key_copy);
+        var list: std.ArrayList(*Mailbox) = .empty;
+        errdefer list.deinit(self.allocator);
+        try list.append(self.allocator, mb);
+        try self.subs.put(key_copy, list);
         return mb;
     }
 
@@ -110,15 +114,11 @@ pub const QueueClient = struct {
 
         const list = self.subs.get(subject) orelse return;
         for (list.items) |mb| {
-            const msg = Message{
-                .subject = try self.allocator.dupe(u8, subject),
-                .data = try self.allocator.dupe(u8, data),
-            };
-            errdefer {
-                var m = msg;
-                m.deinit(self.allocator);
-            }
-            try mb.push(msg);
+            const subj_copy = try self.allocator.dupe(u8, subject);
+            errdefer self.allocator.free(subj_copy);
+            const data_copy = try self.allocator.dupe(u8, data);
+            errdefer self.allocator.free(data_copy);
+            try mb.push(.{ .subject = subj_copy, .data = data_copy });
         }
     }
 

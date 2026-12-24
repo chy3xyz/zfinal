@@ -63,10 +63,16 @@ pub fn checkApprovalSla(
             .warn
         else
             continue;
+        const run_id_dup = try allocator.dupe(u8, p.run_id);
+        errdefer allocator.free(run_id_dup);
+        const subject_dup = try allocator.dupe(u8, p.subject);
+        errdefer allocator.free(subject_dup);
+        const step_name_dup = try allocator.dupe(u8, p.step_name);
+        errdefer allocator.free(step_name_dup);
         try out.append(allocator, .{
-            .run_id = try allocator.dupe(u8, p.run_id),
-            .subject = try allocator.dupe(u8, p.subject),
-            .step_name = try allocator.dupe(u8, p.step_name),
+            .run_id = run_id_dup,
+            .subject = subject_dup,
+            .step_name = step_name_dup,
             .level = level,
             .remaining_ms = remaining,
             .deadline_ms = deadline,
@@ -152,17 +158,17 @@ pub const SlaNotifyGate = struct {
     /// Returns true if this hit should notify (first time or escalation).
     pub fn shouldNotify(self: *SlaNotifyGate, hit: SlaHit) !bool {
         const rank = levelRank(hit.level);
-        const gop = try self.seen.getOrPut(hit.run_id);
-        if (!gop.found_existing) {
-            gop.key_ptr.* = try self.allocator.dupe(u8, hit.run_id);
-            gop.value_ptr.* = rank;
-            return true;
+        if (self.seen.getPtr(hit.run_id)) |existing| {
+            if (rank > existing.*) {
+                existing.* = rank;
+                return true;
+            }
+            return false;
         }
-        if (rank > gop.value_ptr.*) {
-            gop.value_ptr.* = rank;
-            return true;
-        }
-        return false;
+        const key_dup = try self.allocator.dupe(u8, hit.run_id);
+        errdefer self.allocator.free(key_dup);
+        try self.seen.put(key_dup, rank);
+        return true;
     }
 };
 

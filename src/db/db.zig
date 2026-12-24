@@ -16,7 +16,6 @@ fn monoNowNs() u64 {
     return @intCast(@as(i128, ts.sec) * std.time.ns_per_s + ts.nsec);
 }
 const SQLiteDB = @import("drivers/sqlite.zig").SQLiteDB;
-const pg_c = if (build_opts.enable_pg) @import("c_pg") else struct {};
 const build_opts = @import("build_options");
 
 const PostgresDB = if (build_opts.enable_pg)
@@ -75,6 +74,9 @@ const DriverStub = struct {
     pub fn execCached(_: *@This(), _: [:0]const u8, _: []const ?[*:0]const u8, _: []const c_int, _: []const c_int, _: c_int) anyerror!*anyopaque {
         return error.DriverNotEnabled;
     }
+    pub fn execCachedParams(_: *@This(), _: [:0]const u8, _: []const SqlParam) !void {
+        return error.DriverNotEnabled;
+    }
     pub fn releaseCached(_: *@This(), _: [:0]const u8) void {}
 };
 
@@ -107,6 +109,10 @@ pub const DB = struct {
     /// Total number of slow queries observed on this connection.
     /// Useful for /debug/pool endpoint and per-connection health checks.
     slow_query_count: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// Monotonic awake timestamp (ns) when this connection was last verified
+    /// healthy or returned to a ConnectionPool. Used by the pool's idle-ping
+    /// threshold to avoid a redundant network round-trip on hot checkouts.
+    last_used_ns: u64 = 0,
 
     pub const RawBinlogEvent = MySQLDB.RawBinlogEvent;
 
@@ -423,7 +429,7 @@ pub const DB = struct {
         switch (self.driver) {
             .postgres => |*d| {
                 if (build_opts.enable_pg) {
-                    try pgExecCached(d, name, params);
+                    try d.execCachedParams(name, params);
                 } else return error.DriverNotEnabled;
             },
             .mysql => |*d| {
@@ -572,83 +578,6 @@ pub const DeadlockRetry = struct {
     /// with a deadlock-class error. 0 = no retry. 3 = 4 total attempts.
     max_retries: u32 = 3,
 };
-
-/// Bridge `DB.execCached` → `PostgresDB.execPrepared` by converting
-/// `[]const SqlParam` to the `(values, lengths, formats)` triple
-/// `PQexecPrepared` expects. All text/blob buffers are allocated on
-/// `allocator` and freed before returning.
-fn pgExecCached(
-    d: *@import("drivers/postgres.zig").PostgresDB,
-    name: [:0]const u8,
-    params: []const SqlParam,
-) !void {
-    var values: []?[*:0]const u8 = &.{};
-    var lengths: []c_int = &.{};
-    var formats: []c_int = &.{};
-    var strings: [][]u8 = &.{};
-
-    if (params.len > 0) {
-        values = try d.allocator.alloc(?[*:0]const u8, params.len);
-        lengths = try d.allocator.alloc(c_int, params.len);
-        formats = try d.allocator.alloc(c_int, params.len);
-        strings = try d.allocator.alloc([]u8, params.len);
-
-        for (params, 0..) |p, i| {
-            formats[i] = 0;
-            switch (p) {
-                .null => {
-                    values[i] = null;
-                    lengths[i] = 0;
-                },
-                .int => |v| {
-                    const s = try std.fmt.allocPrint(d.allocator, "{d}", .{v});
-                    const s0 = try d.allocator.alloc(u8, s.len + 1);
-                    @memcpy(s0[0..s.len], s);
-                    s0[s.len] = 0;
-                    d.allocator.free(s);
-                    strings[i] = s0;
-                    values[i] = @ptrCast(s0.ptr);
-                    lengths[i] = 0;
-                },
-                .real => |v| {
-                    const s = try std.fmt.allocPrint(d.allocator, "{d}", .{v});
-                    const s0 = try d.allocator.alloc(u8, s.len + 1);
-                    @memcpy(s0[0..s.len], s);
-                    s0[s.len] = 0;
-                    d.allocator.free(s);
-                    strings[i] = s0;
-                    values[i] = @ptrCast(s0.ptr);
-                    lengths[i] = 0;
-                },
-                .text => |v| {
-                    const s0 = try d.allocator.alloc(u8, v.len + 1);
-                    @memcpy(s0[0..v.len], v);
-                    s0[v.len] = 0;
-                    strings[i] = s0;
-                    values[i] = @ptrCast(s0.ptr);
-                    lengths[i] = 0;
-                },
-                .blob => |v| {
-                    values[i] = @ptrCast(@constCast(v.ptr));
-                    lengths[i] = @intCast(v.len);
-                    formats[i] = 1;
-                },
-            }
-        }
-    }
-    defer {
-        for (strings) |s| d.allocator.free(s);
-        if (params.len > 0) {
-            d.allocator.free(values);
-            d.allocator.free(lengths);
-            d.allocator.free(formats);
-            d.allocator.free(strings);
-        }
-    }
-
-    const res = try d.execCached(name, values, lengths, formats, 0); // 0 = text result
-    pg_c.PQclear(res);
-}
 
 /// Returns true if `err` is a deadlock-style error that may succeed on
 /// retry. Matches PG `40P01` (deadlock_detected) and MySQL `1213`

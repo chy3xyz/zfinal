@@ -82,6 +82,11 @@ test "aichat: formatSSERaw produces valid SSE" {
     try testing.expect(std.mem.indexOf(u8, sse, "Hello world!") != null);
 
     try testing.expectEqual('\n', sse[sse.len - 1]);
+
+    // Special characters (quotes/newlines/backslashes) must produce valid JSON inside SSE.
+    const tricky = try aichat.formatSSERaw(allocator, "say \"hi\"\n\\ok");
+    defer allocator.free(tricky);
+    try testing.expect(std.mem.indexOf(u8, tricky, "\\\"hi\\\"\\n\\\\ok") != null);
 }
 
 test "aichat: formatSSE produces valid SSE from tokens" {

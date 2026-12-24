@@ -36,7 +36,9 @@ pub const BusinessCtx = struct {
 };
 
 fn putOwned(obj: *std.json.ObjectMap, allocator: std.mem.Allocator, key: []const u8, value: std.json.Value) !void {
-    try obj.put(allocator, try allocator.dupe(u8, key), value);
+    const k = try allocator.dupe(u8, key);
+    errdefer allocator.free(k);
+    try obj.put(allocator, k, value);
 }
 
 fn isValidIdentifier(s: []const u8) bool {
@@ -114,8 +116,22 @@ fn rowToJson(row: *const Row, columns: []const []const u8, allocator: std.mem.Al
     }
     const n = @min(columns.len, row.cells.len);
     for (0..n) |i| {
-        const key = try allocator.dupe(u8, columns[i]);
-        try obj.put(allocator, key, try cellToJson(row.cells[i], allocator));
+        const val = try cellToJson(row.cells[i], allocator);
+        errdefer switch (val) {
+            .string => |s| allocator.free(s),
+            else => {},
+        };
+        if (obj.getPtr(columns[i])) |existing| {
+            switch (existing.*) {
+                .string => |s| allocator.free(s),
+                else => {},
+            }
+            existing.* = val;
+        } else {
+            const key = try allocator.dupe(u8, columns[i]);
+            errdefer allocator.free(key);
+            try obj.put(allocator, key, val);
+        }
     }
     return .{ .object = obj };
 }
@@ -149,19 +165,24 @@ fn queryToRows(ctx: *SkillContext, db: *DB, sql: []const u8, params: []const Sql
     defer rs.deinit();
 
     var rows = std.json.Array.init(ctx.allocator);
-    errdefer {
+    var rows_owned = true;
+    errdefer if (rows_owned) {
         for (rows.items) |item| @import("skill.zig").freeValue(ctx.allocator, item);
         rows.deinit();
-    }
+    };
     var count: usize = 0;
     while (rs.next()) {
         if (count >= limit) break;
         const row = rs.currentRow() orelse continue;
-        try rows.append(try rowToJson(row, rs.columns, ctx.allocator));
+        const row_val = try rowToJson(row, rs.columns, ctx.allocator);
+        errdefer @import("skill.zig").freeValue(ctx.allocator, row_val);
+        try rows.append(row_val);
         count += 1;
     }
     var out = std.json.ObjectMap{};
+    errdefer @import("skill.zig").freeValue(ctx.allocator, .{ .object = out });
     try putOwned(&out, ctx.allocator, "rows", .{ .array = rows });
+    rows_owned = false;
     try putOwned(&out, ctx.allocator, "count", .{ .integer = @intCast(count) });
     return .{ .object = out };
 }

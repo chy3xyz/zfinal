@@ -36,7 +36,7 @@ pub const Budget = struct {
         if (n == 0) return true;
         var cur = self.used.load(.monotonic);
         while (true) {
-            if (cur + n > self.limit) return false;
+            if (n > self.limit or cur > self.limit - n) return false;
             const prev = self.used.cmpxchgWeak(cur, cur + n, .monotonic, .monotonic);
             if (prev == null) return true;
             cur = prev.?;
@@ -47,7 +47,7 @@ pub const Budget = struct {
     pub fn consume(self: *Budget, n: u64) void {
         var cur = self.used.load(.monotonic);
         while (true) {
-            const next = @min(self.limit, cur + n);
+            const next = @min(self.limit, cur +| n);
             const prev = self.used.cmpxchgWeak(cur, next, .monotonic, .monotonic);
             if (prev == null) return;
             cur = prev.?;
@@ -68,6 +68,10 @@ test "Budget tryConsume respects the limit" {
 test "Budget consume clamps at the limit" {
     var b = Budget.init(50);
     b.consume(100);
+    try std.testing.expectEqual(@as(u64, 50), b.usedTokens());
+    // Extreme values must not overflow u64.
+    try std.testing.expect(!b.tryConsume(std.math.maxInt(u64)));
+    b.consume(std.math.maxInt(u64));
     try std.testing.expectEqual(@as(u64, 50), b.usedTokens());
 }
 

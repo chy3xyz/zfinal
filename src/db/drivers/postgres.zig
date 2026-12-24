@@ -21,7 +21,9 @@ const c = @import("c_pg");
 pub fn translatePlaceholders(allocator: std.mem.Allocator, sql: [:0]const u8) ![:0]const u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, sql.len + 16);
 
+    var num_buf: [24]u8 = undefined;
     var index: usize = 0;
     var i: usize = 0;
     while (i < sql.len) {
@@ -33,8 +35,7 @@ pub fn translatePlaceholders(allocator: std.mem.Allocator, sql: [:0]const u8) ![
                     continue;
                 }
                 index += 1;
-                const number = try std.fmt.allocPrint(allocator, "${d}", .{index});
-                defer allocator.free(number);
+                const number = std.fmt.bufPrint(&num_buf, "${d}", .{index}) catch unreachable;
                 try out.appendSlice(allocator, number);
                 i += 1;
             },
@@ -48,6 +49,37 @@ pub fn translatePlaceholders(allocator: std.mem.Allocator, sql: [:0]const u8) ![
     }
 
     // `toOwnedSliceSentinel` appends the terminator itself.
+    return out.toOwnedSliceSentinel(allocator, 0);
+}
+
+/// Append a libpq conninfo `key='escaped_value'` pair, escaping `\` and `'`
+/// per PostgreSQL libpq keyword/value rules so spaces, quotes, or embedded
+/// `sslmode=disable` tokens in user/password/host/database cannot inject
+/// arbitrary libpq parameters.
+pub fn appendLibpqParam(allocator: std.mem.Allocator, out: *std.ArrayList(u8), key: []const u8, val: []const u8) !void {
+    if (out.items.len > 0) try out.append(allocator, ' ');
+    try out.appendSlice(allocator, key);
+    try out.appendSlice(allocator, "='");
+    for (val) |ch| {
+        if (ch == '\'' or ch == '\\') try out.append(allocator, '\\');
+        try out.append(allocator, ch);
+    }
+    try out.append(allocator, '\'');
+}
+
+/// Build a NUL-terminated `DEALLOCATE "<escaped>"` statement with `"` doubled
+/// per PostgreSQL identifier quoting rules (prevents SQL injection and
+/// guarantees NUL termination for `PQexec`).
+pub fn buildDeallocateSql(allocator: std.mem.Allocator, name: []const u8) ![:0]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, "DEALLOCATE \"\"".len + name.len + 4);
+    try out.appendSlice(allocator, "DEALLOCATE \"");
+    for (name) |ch| {
+        if (ch == '"') try out.append(allocator, '"');
+        try out.append(allocator, ch);
+    }
+    try out.append(allocator, '"');
     return out.toOwnedSliceSentinel(allocator, 0);
 }
 
@@ -108,71 +140,49 @@ pub const PostgresDB = struct {
     };
 
     pub fn connect(allocator: std.mem.Allocator, config: DBConfig) !PostgresDB {
-        var conn_buf: [1024]u8 = undefined;
-        // Build the conninfo string. If unix_socket is set, the host is
-        // the socket path (libpq accepts `host=/path/to/socket` directly)
-        // and the port is irrelevant — we omit it to avoid libpq errors.
-        const base = if (config.unix_socket) |sock| try std.fmt.bufPrint(
-            &conn_buf,
-            "host={s} dbname={s} user={s} password={s} connect_timeout={d} client_encoding=UTF8",
-            .{
-                sock,
-                config.database,
-                config.username orelse "",
-                config.password orelse "",
-                config.timeout,
-            },
-        ) else try std.fmt.bufPrint(
-            &conn_buf,
-            "host={s} port={d} dbname={s} user={s} password={s} connect_timeout={d} client_encoding=UTF8",
-            .{
-                config.host orelse "localhost",
-                config.port orelse 5432,
-                config.database,
-                config.username orelse "",
-                config.password orelse "",
-                config.timeout,
-            },
-        );
-        conn_buf[base.len] = 0;
+        var conn_list: std.ArrayList(u8) = .empty;
+        defer {
+            @memset(conn_list.items, 0);
+            conn_list.deinit(allocator);
+        }
+
+        // Build libpq conninfo with single-quoted/escaped values so spaces,
+        // quotes, or backslashes in passwords/usernames/host/dbname can never
+        // inject extra libpq parameters (e.g. `sslmode=disable`).
+        if (config.unix_socket) |sock| {
+            try appendLibpqParam(allocator, &conn_list, "host", sock);
+        } else {
+            try appendLibpqParam(allocator, &conn_list, "host", config.host orelse "localhost");
+            var port_buf: [16]u8 = undefined;
+            const port_s = std.fmt.bufPrint(&port_buf, "{d}", .{config.port orelse 5432}) catch unreachable;
+            try appendLibpqParam(allocator, &conn_list, "port", port_s);
+        }
+        try appendLibpqParam(allocator, &conn_list, "dbname", config.database);
+        try appendLibpqParam(allocator, &conn_list, "user", config.username orelse "");
+        try appendLibpqParam(allocator, &conn_list, "password", config.password orelse "");
+        var timeout_buf: [16]u8 = undefined;
+        const timeout_s = std.fmt.bufPrint(&timeout_buf, "{d}", .{config.timeout}) catch unreachable;
+        try appendLibpqParam(allocator, &conn_list, "connect_timeout", timeout_s);
+        try appendLibpqParam(allocator, &conn_list, "client_encoding", "UTF8");
 
         // Append sslmode= if non-default. libpq's default is 'prefer' which
         // silently downgrades to non-SSL on failure — cloud DBs (RDS, Cloud SQL)
         // require an explicit 'require' or stricter.
-        var ssl_buf: [64]u8 = undefined;
-        const ssl_suffix: []const u8 = switch (config.ssl_mode) {
-            .disable => blk: {
-                const s = try std.fmt.bufPrint(&ssl_buf, " sslmode=disable", .{});
-                break :blk s;
-            },
-            .prefer => "", // libpq default — no need to append
-            .require => blk: {
-                const s = try std.fmt.bufPrint(&ssl_buf, " sslmode=require", .{});
-                break :blk s;
-            },
-            .verify_ca => blk: {
-                const s = try std.fmt.bufPrint(&ssl_buf, " sslmode=verify-ca", .{});
-                break :blk s;
-            },
-            .verify_full => blk: {
-                const s = try std.fmt.bufPrint(&ssl_buf, " sslmode=verify-full", .{});
-                break :blk s;
-            },
-        };
+        switch (config.ssl_mode) {
+            .disable => try appendLibpqParam(allocator, &conn_list, "sslmode", "disable"),
+            .prefer => {},
+            .require => try appendLibpqParam(allocator, &conn_list, "sslmode", "require"),
+            .verify_ca => try appendLibpqParam(allocator, &conn_list, "sslmode", "verify-ca"),
+            .verify_full => try appendLibpqParam(allocator, &conn_list, "sslmode", "verify-full"),
+        }
 
-        // Compose final conninfo: base + suffix
-        var final_buf: [1100]u8 = undefined;
-        const final_len = base.len + ssl_suffix.len;
-        if (final_len > final_buf.len) return error.ConnectionFailed;
-        @memcpy(final_buf[0..base.len], base);
-        @memcpy(final_buf[base.len..final_len], ssl_suffix);
-        final_buf[final_len] = 0;
-        const conn_str: [:0]const u8 = final_buf[0..final_len :0];
+        const conn_str = try conn_list.toOwnedSliceSentinel(allocator, 0);
+        defer {
+            @memset(conn_str, 0);
+            allocator.free(conn_str);
+        }
 
-        const conn = c.PQconnectdb(conn_str);
-        @memset(&conn_buf, 0);
-        @memset(&ssl_buf, 0);
-        @memset(&final_buf, 0);
+        const conn = c.PQconnectdb(conn_str.ptr);
         if (c.PQstatus(conn) != c.CONNECTION_OK) {
             const msg = c.PQerrorMessage(conn);
             std.debug.print("PostgreSQL connect failed: {s}\n", .{msg});
@@ -185,11 +195,18 @@ pub const PostgresDB = struct {
 
     pub fn close(self: *PostgresDB) void {
         // Release any cached prepared statements (DEALLOCATE on server).
+        // Do NOT call `releaseCached()` inside the loop — it mutates
+        // `cache.items` and frees `entry.name`/`entry.sql`, which would
+        // double-free and invalidate iteration.
         if (self.stmt_cache) |*cache| {
             for (cache.items) |entry| {
-                const name_z = std.fmt.allocPrint(self.allocator, "{s}\x00", .{entry.name}) catch continue;
-                defer self.allocator.free(name_z);
-                self.releaseCached(name_z[0 .. name_z.len - 1 :0]) catch {};
+                if (self.conn) |cxn| {
+                    if (buildDeallocateSql(self.allocator, entry.name)) |dealloc_sql| {
+                        defer self.allocator.free(dealloc_sql);
+                        const res = c.PQexec(cxn, dealloc_sql.ptr);
+                        if (res != null) c.PQclear(res);
+                    } else |_| {}
+                }
                 self.allocator.free(entry.name);
                 self.allocator.free(entry.sql);
             }
@@ -302,13 +319,21 @@ pub const PostgresDB = struct {
         const n_rows: usize = @intCast(c.PQntuples(res));
 
         var columns = try self.allocator.alloc([]const u8, n_cols);
-        errdefer self.allocator.free(columns);
+        var filled_cols: usize = 0;
+        var owned_by_rs = false;
+        errdefer if (!owned_by_rs) {
+            for (columns[0..filled_cols]) |col| self.allocator.free(col);
+            self.allocator.free(columns);
+        };
         for (0..n_cols) |i| {
             columns[i] = try self.allocator.dupe(u8, std.mem.span(c.PQfname(res, @intCast(i))));
+            filled_cols += 1;
         }
 
         var result_set = ResultSet.init(self.allocator, columns);
+        owned_by_rs = true;
         errdefer result_set.deinit();
+        try result_set.rows.ensureTotalCapacity(self.allocator, n_rows);
 
         // Cache column OIDs once — PQftype is O(n*rows) otherwise.
         var col_oids = try self.allocator.alloc(c.Oid, n_cols);
@@ -319,8 +344,9 @@ pub const PostgresDB = struct {
 
         for (0..n_rows) |ri| {
             var cells = try self.allocator.alloc(Cell, n_cols);
+            var filled_cells: usize = 0;
             errdefer {
-                for (cells) |cell| switch (cell) {
+                for (cells[0..filled_cells]) |cell| switch (cell) {
                     .text => |t| self.allocator.free(t),
                     .blob => |b| self.allocator.free(b),
                     else => {},
@@ -329,6 +355,7 @@ pub const PostgresDB = struct {
             }
             for (0..n_cols) |ci| {
                 cells[ci] = try readPgCell(self.allocator, res, @intCast(ri), @intCast(ci), col_oids[ci]);
+                filled_cells += 1;
             }
             try result_set.addRow(cells);
         }
@@ -336,20 +363,16 @@ pub const PostgresDB = struct {
         return result_set;
     }
 
-    /// Open an incremental query iterator. Uses libpq's single-row mode
-    /// (set BEFORE the query) so `PQgetResult` returns one row at a time
-    /// instead of materializing the full result set.
+    /// Open an incremental query iterator. Uses libpq's async `PQsendQueryParams`
+    /// followed by `PQsetSingleRowMode` (libpq requires single-row mode to be
+    /// enabled AFTER dispatching an async query and BEFORE `PQgetResult`),
+    /// yielding one row at a time instead of materializing the full result set.
     ///
     /// Memory usage is O(1) per row. Caller MUST call `iter.deinit()`
     /// to consume any trailing status from the connection, even if the
     /// iteration was aborted early.
     pub fn queryIter(self: *PostgresDB, sql: [:0]const u8, params: []const SqlParam) !PgIter {
         const cxn = self.conn orelse return error.ConnectionFailed;
-
-        // Enable single-row mode for the NEXT query. Returns 1 on success.
-        if (c.PQsetSingleRowMode(cxn) != 1) {
-            return error.QueryFailed;
-        }
 
         const bind = try buildParams(self.allocator, params);
         defer freeParams(self.allocator, bind);
@@ -359,7 +382,7 @@ pub const PostgresDB = struct {
         const translated = try translatePlaceholders(self.allocator, sql);
         defer self.allocator.free(translated);
 
-        const res = c.PQexecParams(
+        if (c.PQsendQueryParams(
             cxn,
             translated.ptr,
             @intCast(params.len),
@@ -368,12 +391,31 @@ pub const PostgresDB = struct {
             bind.lengths.ptr,
             bind.formats.ptr,
             result_format,
-        );
+        ) != 1) {
+            return error.QueryFailed;
+        }
 
+        // Enable single-row mode for the in-flight async query. Returns 1 on success.
+        if (c.PQsetSingleRowMode(cxn) != 1) {
+            while (c.PQgetResult(cxn)) |drain_res| c.PQclear(drain_res);
+            return error.QueryFailed;
+        }
+
+        const res = c.PQgetResult(cxn);
         if (res == null) {
-            // Connection-level failure during query.
             const d = extractPgDiag(null);
-            std.debug.print("PostgreSQL queryIter PQexec returned NULL: {s}\n", .{d.message});
+            std.debug.print("PostgreSQL queryIter PQgetResult returned NULL: {s}\n", .{d.message});
+            return diag.toError(d.code);
+        }
+        errdefer {
+            c.PQclear(res);
+            while (c.PQgetResult(cxn)) |drain_res| c.PQclear(drain_res);
+        }
+
+        const st = c.PQresultStatus(res);
+        if (st != c.PGRES_SINGLE_TUPLE and st != c.PGRES_TUPLES_OK) {
+            const d = extractPgDiag(res);
+            std.debug.print("PostgreSQL queryIter failed [{s}]: {s}\n", .{ d.raw, d.message });
             return diag.toError(d.code);
         }
 
@@ -388,12 +430,14 @@ pub const PostgresDB = struct {
 
         // Build column name slice (borrowed from res — must dup).
         var col_names = try self.allocator.alloc([]const u8, n_cols);
+        var filled_names: usize = 0;
         errdefer {
-            for (col_names) |n| self.allocator.free(n);
+            for (col_names[0..filled_names]) |n| self.allocator.free(n);
             self.allocator.free(col_names);
         }
         for (0..n_cols) |i| {
             col_names[i] = try self.allocator.dupe(u8, std.mem.span(c.PQfname(res, @intCast(i))));
+            filled_names += 1;
         }
 
         return .{
@@ -456,8 +500,9 @@ pub const PostgresDB = struct {
                     return null;
                 }
                 var cells = try self.allocator.alloc(Cell, self.n_cols);
+                var filled_cells: usize = 0;
                 errdefer {
-                    for (cells) |cell| switch (cell) {
+                    for (cells[0..filled_cells]) |cell| switch (cell) {
                         .text => |t| self.allocator.free(t),
                         .blob => |b| self.allocator.free(b),
                         else => {},
@@ -469,6 +514,7 @@ pub const PostgresDB = struct {
                 }
                 for (0..self.n_cols) |ci| {
                     cells[ci] = try readPgCell(self.allocator, res, 0, @intCast(ci), self.col_oids[ci]);
+                    filled_cells += 1;
                 }
                 // Clear this res, advance to next via PQgetResult on next .next() call.
                 c.PQclear(res);
@@ -477,8 +523,9 @@ pub const PostgresDB = struct {
             } else if (status == c.PGRES_SINGLE_TUPLE) {
                 // Older libpq versions return this for single-row mode.
                 var cells = try self.allocator.alloc(Cell, self.n_cols);
+                var filled_cells: usize = 0;
                 errdefer {
-                    for (cells) |cell| switch (cell) {
+                    for (cells[0..filled_cells]) |cell| switch (cell) {
                         .text => |t| self.allocator.free(t),
                         .blob => |b| self.allocator.free(b),
                         else => {},
@@ -490,6 +537,7 @@ pub const PostgresDB = struct {
                 }
                 for (0..self.n_cols) |ci| {
                     cells[ci] = try readPgCell(self.allocator, res, 0, @intCast(ci), self.col_oids[ci]);
+                    filled_cells += 1;
                 }
                 c.PQclear(res);
                 self.current_res = null;
@@ -518,18 +566,11 @@ pub const PostgresDB = struct {
             // would otherwise leak this result (with all its rows).
             if (self.current_res) |r| c.PQclear(r);
             self.current_res = null;
-            // Drain any remaining PQgetResult calls until null is returned,
-            // plus one more to consume trailing status (libpq requires this).
-            if (!self.done) {
-                // Caller exited early without exhausting — drain.
-                while (true) {
-                    const r = c.PQgetResult(self.conn);
-                    if (r == null) break;
-                    c.PQclear(r);
-                }
+            // Drain any remaining PGresults until libpq returns NULL so no
+            // trailing PGresult is leaked and the connection returns to idle.
+            while (c.PQgetResult(self.conn)) |r| {
+                c.PQclear(r);
             }
-            // Final drain call (after null result) — required by libpq.
-            _ = c.PQgetResult(self.conn);
 
             for (self.col_names) |n| self.allocator.free(n);
             if (self.col_names.len > 0) self.allocator.free(self.col_names);
@@ -597,6 +638,30 @@ pub const PostgresDB = struct {
         return res orelse return error.ConnectionFailed;
     }
 
+    /// Execute a previously-prepared non-query statement with typed `SqlParam`s,
+    /// validating `PQresultStatus` and updating `last_affected`.
+    pub fn execCachedParams(
+        self: *PostgresDB,
+        name: [:0]const u8,
+        params: []const SqlParam,
+    ) !void {
+        const bind = try buildParams(self.allocator, params);
+        defer freeParams(self.allocator, bind);
+
+        const res = try self.execCached(name, bind.values, bind.lengths, bind.formats, 0);
+        defer c.PQclear(res);
+
+        const st = c.PQresultStatus(res);
+        if (st != c.PGRES_COMMAND_OK and st != c.PGRES_TUPLES_OK) {
+            const d = extractPgDiag(res);
+            std.debug.print("PostgreSQL execCached failed [{s}]: {s}\n", .{ d.raw, d.message });
+            return diag.toError(d.code);
+        }
+
+        const s = std.mem.span(c.PQcmdTuples(res));
+        self.last_affected = if (s.len > 0) std.fmt.parseInt(i64, s, 10) catch 0 else 0;
+    }
+
     /// Execute a previously-prepared statement and return the result set.
     /// Uses binary result format (`result_format = 1`) for typed cell reads.
     /// The returned `ResultSet` owns all row/column memory; the underlying
@@ -626,7 +691,7 @@ pub const PostgresDB = struct {
     /// `prepareCached(name, ...)` is called again.
     pub fn releaseCached(self: *PostgresDB, name: [:0]const u8) !void {
         const cxn = self.conn orelse return error.ConnectionFailed;
-        const dealloc_sql = try std.fmt.allocPrint(self.allocator, "DEALLOCATE \"{s}\"", .{name});
+        const dealloc_sql = try buildDeallocateSql(self.allocator, name);
         defer self.allocator.free(dealloc_sql);
         const res = c.PQexec(cxn, dealloc_sql.ptr);
         defer c.PQclear(res);
@@ -669,6 +734,7 @@ pub const PostgresDB = struct {
         var owned = try allocator.alloc(bool, params.len);
         errdefer allocator.free(owned);
         @memset(owned, false);
+        errdefer for (strings, owned) |s, own| if (own) allocator.free(s);
 
         for (params, 0..) |p, i| {
             formats[i] = 0;
@@ -678,34 +744,25 @@ pub const PostgresDB = struct {
                     lengths[i] = 0;
                 },
                 .int => |v| {
-                    const s = try std.fmt.allocPrint(allocator, "{d}", .{v});
-                    defer allocator.free(s);
-                    const s0 = try allocator.alloc(u8, s.len + 1);
-                    @memcpy(s0[0..s.len], s);
-                    s0[s.len] = 0;
-                    strings[i] = s0;
+                    const s0 = try std.fmt.allocPrintSentinel(allocator, "{d}", .{v}, 0);
+                    strings[i] = s0[0 .. s0.len + 1];
                     owned[i] = true;
-                    values[i] = @ptrCast(s0.ptr);
+                    values[i] = s0.ptr;
                     lengths[i] = 0;
                 },
                 .real => |v| {
-                    const s = try std.fmt.allocPrint(allocator, "{d}", .{v});
-                    defer allocator.free(s);
-                    const s0 = try allocator.alloc(u8, s.len + 1);
-                    @memcpy(s0[0..s.len], s);
-                    s0[s.len] = 0;
-                    strings[i] = s0;
+                    const s0 = try std.fmt.allocPrintSentinel(allocator, "{d}", .{v}, 0);
+                    strings[i] = s0[0 .. s0.len + 1];
                     owned[i] = true;
-                    values[i] = @ptrCast(s0.ptr);
+                    values[i] = s0.ptr;
                     lengths[i] = 0;
                 },
                 .text => |v| {
-                    const s = try allocator.alloc(u8, v.len + 1);
-                    @memcpy(s[0..v.len], v);
-                    s[v.len] = 0;
-                    strings[i] = s;
+                    const s = try allocator.allocSentinel(u8, v.len, 0);
+                    @memcpy(s, v);
+                    strings[i] = s[0 .. s.len + 1];
                     owned[i] = true;
-                    values[i] = @ptrCast(s.ptr);
+                    values[i] = s.ptr;
                     lengths[i] = 0;
                 },
                 .blob => |v| {
@@ -774,51 +831,51 @@ pub const PostgresDB = struct {
     fn readPgCell(allocator: std.mem.Allocator, res: *c.PGresult, row: c_int, col: c_int, oid: c.Oid) !Cell {
         if (c.PQgetisnull(res, row, col) == 1) return .null;
 
-        // Native binary reads. Endian: server is big-endian; Zig host is
-        // typically little-endian on x86/aarch64. We use std.mem.nativeToBig
-        // for ints (network byte order = big).
+        const raw_len_c = c.PQgetlength(res, row, col);
+        if (raw_len_c < 0) return error.QueryFailed;
+        const len: usize = @intCast(raw_len_c);
+        const v = c.PQgetvalue(res, row, col);
+
+        // Native binary reads with strict wire-length validation so a short
+        // or text-mode cell can never over-read libpq's result buffer.
         switch (oid) {
             c.ZF_INT8OID => {
-                const v = c.PQgetvalue(res, row, col);
+                if (len != 8) return error.InvalidBinaryValue;
                 const big = std.mem.readInt(i64, v[0..8], .big);
                 return .{ .int = big };
             },
             c.ZF_INT4OID => {
-                const v = c.PQgetvalue(res, row, col);
+                if (len != 4) return error.InvalidBinaryValue;
                 const big = std.mem.readInt(i32, v[0..4], .big);
                 return .{ .int = big };
             },
             c.ZF_INT2OID => {
-                const v = c.PQgetvalue(res, row, col);
+                if (len != 2) return error.InvalidBinaryValue;
                 const big = std.mem.readInt(i16, v[0..2], .big);
                 return .{ .int = big };
             },
             c.ZF_FLOAT8OID => {
-                const v = c.PQgetvalue(res, row, col);
+                if (len != 8) return error.InvalidBinaryValue;
                 const bits = std.mem.readInt(u64, v[0..8], .big);
                 return .{ .float = @bitCast(bits) };
             },
             c.ZF_FLOAT4OID => {
-                const v = c.PQgetvalue(res, row, col);
+                if (len != 4) return error.InvalidBinaryValue;
                 const bits = std.mem.readInt(u32, v[0..4], .big);
                 return .{ .float = @as(f32, @bitCast(bits)) };
             },
             c.ZF_BOOLOID => {
-                const v = c.PQgetvalue(res, row, col);
+                if (len != 1) return error.InvalidBinaryValue;
                 return .{ .bool = v[0] != 0 };
             },
             c.ZF_BYTEAOID => {
-                const v = c.PQgetvalue(res, row, col);
-                const len: usize = @intCast(c.PQgetlength(res, row, col));
                 return .{ .blob = try allocator.dupe(u8, v[0..len]) };
             },
             c.ZF_OIDOID => {
-                const v = c.PQgetvalue(res, row, col);
+                if (len != 4) return error.InvalidBinaryValue;
                 return .{ .int = std.mem.readInt(u32, v[0..4], .big) };
             },
             else => {
-                const v = c.PQgetvalue(res, row, col);
-                const len: usize = @intCast(c.PQgetlength(res, row, col));
                 const raw = v[0..len];
 
                 // Types below have a binary form that differs from their text
@@ -1008,9 +1065,9 @@ fn formatTimeTz(allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
     var len = try writeTimeOfDay(&buf, std.mem.readInt(i64, raw[0..8], .big));
 
     // PostgreSQL stores the zone as seconds *west* of UTC, so the sign of the
-    // displayed offset is inverted.
-    const zone = -std.mem.readInt(i32, raw[8..12], .big);
-    const abs: u32 = @intCast(if (zone < 0) -zone else zone);
+    // displayed offset is inverted. Widen to i64 so minInt(i32) cannot overflow.
+    const zone: i64 = -@as(i64, std.mem.readInt(i32, raw[8..12], .big));
+    const abs: u64 = @abs(zone);
     const hh = abs / 3600;
     const mm = (abs % 3600) / 60;
     const tail = if (mm == 0)
@@ -1201,4 +1258,22 @@ test "translatePlaceholders leaves parameterless SQL alone" {
     const got = try translatePlaceholders(a, "SELECT 1");
     defer a.free(got);
     try std.testing.expectEqualStrings("SELECT 1", got);
+}
+
+test "appendLibpqParam escapes quotes and backslashes against conninfo injection" {
+    const a = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+
+    try appendLibpqParam(a, &out, "user", "alice");
+    try appendLibpqParam(a, &out, "password", "p'w\\ sslmode=disable");
+    try std.testing.expectEqualStrings("user='alice' password='p\\'w\\\\ sslmode=disable'", out.items);
+}
+
+test "buildDeallocateSql escapes double quotes and NUL-terminates" {
+    const a = std.testing.allocator;
+    const sql = try buildDeallocateSql(a, "stmt\"; DROP TABLE users; --");
+    defer a.free(sql);
+    try std.testing.expectEqualStrings("DEALLOCATE \"stmt\"\"; DROP TABLE users; --\"", sql);
+    try std.testing.expectEqual(@as(u8, 0), sql[sql.len]);
 }

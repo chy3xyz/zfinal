@@ -74,6 +74,21 @@ Prefer reverse-proxy keep-alive in production until #25017 is fixed.
 14. **#25017 assert gone on Zig 0.17.1** — documented; KA opt-in via
     `ZF_FORCE_CONNECTION_CLOSE=0` on blog-single; `benchmark/run_ka_soak.sh`.
 
+## What ZFinal adopted (v0.28.17 HTTP concurrency + Sharded Reactor)
+
+15. **`Group.concurrent` + bounded 503 shedding** — replaced `Group.async` in
+    `src/core/server.zig` so saturating connections never falls back to
+    `groupAsyncEager` and hijacks `acceptLoop`.
+16. **16-shard `O(1)` connection registry + `TCP_NODELAY`** — eliminates global
+    `conns_mutex` contention and Nagle/delayed-ACK 40ms spikes; last keep-alive
+    request (`max_requests_per_conn`) sends `Connection: close` cleanly.
+17. **Opt-in sharded `kqueue`/`epoll` Reactor (`ServerConfig.io_mode = .reactor`)** —
+    `src/core/reactor.zig` provides `O(cpu_count)` shard threads, optional
+    blocking worker pool (`reactor_worker_threads` / `reactor_worker_queue_cap`),
+    and seamless WS / SSE / chunked / large-body handoff. See
+    [http_concurrency.md](http_concurrency.md) for architecture and `c=50..400`
+    `ReleaseSafe` benchmarks.
+
 ## Remaining portable wins
 
 | Rank | Technique | Notes |
@@ -83,10 +98,8 @@ Prefer reverse-proxy keep-alive in production until #25017 is fixed.
 
 ### Still gated on KA soak (not on #25017 assert)
 
-- Default `force_connection_close = false`（Lighting QPS 主杠杆；0.17.1 已可试验）
-- Pipelining leftover `copyForwards`
+- Default `force_connection_close = false`（Lighting QPS 主杠杆；0.17.1 已可试验，现可配合 `io_mode = .reactor`）
 - Connection-scoped `ArenaAllocator.reset(.retain_with_limit = 64KiB)`
-- KA-mode `registerConn` sharding (every KA conn still takes the global mutex)
 
 ### Suggested next
 

@@ -62,8 +62,10 @@ pub const TokenQuota = struct {
         while (rs.next()) {
             const row = rs.currentRowMut() orelse continue;
             const tid = (try row.getInt(0)) orelse continue;
-            const limit_n: usize = @intCast((try row.getInt(1)) orelse @as(i64, @intCast(self.default_limit)));
-            const used_n: usize = @intCast((try row.getInt(2)) orelse 0);
+            const raw_limit = (try row.getInt(1)) orelse @as(i64, @intCast(self.default_limit));
+            const raw_used = (try row.getInt(2)) orelse 0;
+            const limit_n: usize = @intCast(@max(raw_limit, 0));
+            const used_n: usize = @intCast(@max(raw_used, 0));
             const ps = (try row.getInt(3)) orelse 0;
             const pm = (try row.getInt(4)) orelse 0;
             if (self.period_ms == 0 and pm > 0) {
@@ -138,14 +140,19 @@ pub const TokenQuota = struct {
         if (obj.get("period_ms")) |v| {
             if (v == .integer) self.period_ms = v.integer;
         }
-        const arr = (obj.get("buckets") orelse return).array;
-        for (arr.items) |item| {
+        const buckets_val = obj.get("buckets") orelse return;
+        if (buckets_val != .array) return error.InvalidQuotaJson;
+        for (buckets_val.array.items) |item| {
             if (item != .object) continue;
             const o = item.object;
-            const tid = (o.get("tenant_id") orelse continue).integer;
-            const limit: usize = @intCast((o.get("limit") orelse continue).integer);
-            const used_n: usize = @intCast((o.get("used") orelse continue).integer);
-            try self.buckets.put(@intCast(tid), .{ .limit = limit, .used = used_n });
+            const tid_v = o.get("tenant_id") orelse continue;
+            const lim_v = o.get("limit") orelse continue;
+            const used_v = o.get("used") orelse continue;
+            if (tid_v != .integer or lim_v != .integer or used_v != .integer) continue;
+            if (lim_v.integer < 0 or used_v.integer < 0) continue;
+            const limit: usize = @intCast(lim_v.integer);
+            const used_n: usize = @intCast(used_v.integer);
+            try self.buckets.put(tid_v.integer, .{ .limit = limit, .used = used_n });
         }
     }
 
@@ -173,13 +180,13 @@ pub const TokenQuota = struct {
             gop.value_ptr.* = .{ .limit = self.default_limit, .used = 0 };
         }
         const b = gop.value_ptr;
-        if (b.used + tokens > b.limit) return error.QuotaExceeded;
+        if (tokens > b.limit or b.used > b.limit - tokens) return error.QuotaExceeded;
         b.used += tokens;
         self.persistLocked(tenant_id, b.*);
     }
 
     pub fn record(self: *TokenQuota, tenant_id: i64, prompt_tokens: usize, completion_tokens: usize) !void {
-        try self.tryConsume(tenant_id, prompt_tokens +% completion_tokens);
+        try self.tryConsume(tenant_id, prompt_tokens +| completion_tokens);
     }
 
     pub fn used(self: *TokenQuota, tenant_id: i64) usize {
@@ -226,6 +233,11 @@ test "TokenQuota tryConsume" {
     try q.tryConsume(1, 6);
     try q.tryConsume(1, 4);
     try std.testing.expectError(error.QuotaExceeded, q.tryConsume(1, 1));
+    // Huge token request must reject without integer overflow panic.
+    try std.testing.expectError(error.QuotaExceeded, q.tryConsume(1, std.math.maxInt(usize)));
+    // Malformed loadJson must not panic on wrong types or negative counts.
+    try std.testing.expectError(error.InvalidQuotaJson, q.loadJson("{\"buckets\":\"bad\"}"));
+    try q.loadJson("{\"buckets\":[{\"tenant_id\":\"x\",\"limit\":10,\"used\":0},{\"tenant_id\":2,\"limit\":-5,\"used\":1}]}");
 }
 
 test "TokenQuota setLimit used remaining prometheus" {

@@ -66,7 +66,6 @@ pub fn ModelWithPK(comptime T: type, comptime table_name: []const u8, comptime p
                     var vbuf: [512]u8 = undefined;
                     var cl: usize = 0;
                     var vl: usize = 0;
-                    var idx: usize = 1;
                     for (fields) |f| {
                         if (std.mem.eql(u8, f.name, pk_name)) continue;
                         if (cl > 0) {
@@ -81,12 +80,8 @@ pub fn ModelWithPK(comptime T: type, comptime table_name: []const u8, comptime p
                             vbuf[vl + 1] = ' ';
                             vl += 2;
                         }
-                        const num = std.fmt.comptimePrint("${d}", .{idx});
-                        for (num, 0..) |c, j| {
-                            vbuf[vl + j] = c;
-                        }
-                        vl += num.len;
-                        idx += 1;
+                        vbuf[vl] = '?';
+                        vl += 1;
                     }
                     break :blk "INSERT INTO " ++ table_name ++ " (" ++ cbuf[0..cl] ++ ") VALUES (" ++ vbuf[0..vl] ++ ")";
                 }), &params);
@@ -113,7 +108,6 @@ pub fn ModelWithPK(comptime T: type, comptime table_name: []const u8, comptime p
                 try db.execParams(@ptrCast(comptime blk: {
                     var sbuf: [2048]u8 = undefined;
                     var sl: usize = 0;
-                    var idx: usize = 1;
                     for (fields) |f| {
                         if (std.mem.eql(u8, f.name, pk_name)) continue;
                         if (sl > 0) {
@@ -123,15 +117,11 @@ pub fn ModelWithPK(comptime T: type, comptime table_name: []const u8, comptime p
                         }
                         @memcpy(sbuf[sl..][0..f.name.len], f.name);
                         sl += f.name.len;
-                        const eq = std.fmt.comptimePrint(" = ${d}", .{idx});
-                        for (eq, 0..) |c, j| {
-                            sbuf[sl + j] = c;
-                        }
+                        const eq = " = ?";
+                        @memcpy(sbuf[sl..][0..eq.len], eq);
                         sl += eq.len;
-                        idx += 1;
                     }
-                    const wnum = std.fmt.comptimePrint(" WHERE " ++ pk_name ++ " = ${d}", .{idx});
-                    break :blk "UPDATE " ++ table_name ++ " SET " ++ sbuf[0..sl] ++ wnum;
+                    break :blk "UPDATE " ++ table_name ++ " SET " ++ sbuf[0..sl] ++ " WHERE " ++ pk_name ++ " = ?";
                 }), &params);
             }
 
@@ -143,10 +133,14 @@ pub fn ModelWithPK(comptime T: type, comptime table_name: []const u8, comptime p
             }
         };
 
+        const sql_find_by_id: [:0]const u8 = "SELECT * FROM " ++ table_name ++ " WHERE " ++ pk_name ++ " = ?";
+        const sql_find_all: [:0]const u8 = "SELECT * FROM " ++ table_name;
+        const sql_delete_by_id: [:0]const u8 = "DELETE FROM " ++ table_name ++ " WHERE " ++ pk_name ++ " = ?";
+        const sql_paginate: [:0]const u8 = "SELECT * FROM " ++ table_name ++ " LIMIT ? OFFSET ?";
+        const sql_count: [:0]const u8 = "SELECT COUNT(*) FROM " ++ table_name;
+
         pub fn findById(db: *DB, id: i64, allocator: std.mem.Allocator) !?Instance {
-            const sql = try std.fmt.allocPrintSentinel(allocator, "SELECT * FROM {s} WHERE " ++ pk_name ++ " = $1", .{table_name}, 0);
-            defer allocator.free(sql);
-            var result = try db.queryParams(sql, &.{SqlParam{ .int = id }});
+            var result = try db.queryParams(sql_find_by_id, &.{SqlParam{ .int = id }});
             defer result.deinit();
             if (result.next()) {
                 if (result.getCurrentRowMap()) |row| return try mapFromRow(allocator, row);
@@ -155,9 +149,7 @@ pub fn ModelWithPK(comptime T: type, comptime table_name: []const u8, comptime p
         }
 
         pub fn findAll(db: *DB, allocator: std.mem.Allocator) ![]Instance {
-            const sql = try std.fmt.allocPrintSentinel(allocator, "SELECT * FROM {s}", .{table_name}, 0);
-            defer allocator.free(sql);
-            var result = try db.query(sql);
+            var result = try db.query(sql_find_all);
             defer result.deinit();
             var list = std.ArrayList(Instance).empty;
             errdefer {
@@ -171,12 +163,14 @@ pub fn ModelWithPK(comptime T: type, comptime table_name: []const u8, comptime p
         }
 
         pub fn findWhere(db: *DB, comptime where_sql: [:0]const u8, params: []const SqlParam, allocator: std.mem.Allocator) ![]Instance {
-            const sql = try std.fmt.allocPrintSentinel(allocator, "SELECT * FROM {s} WHERE {s}", .{ table_name, where_sql }, 0);
-            defer allocator.free(sql);
+            const sql: [:0]const u8 = "SELECT * FROM " ++ table_name ++ " WHERE " ++ where_sql;
             var result = try db.queryParams(sql, params);
             defer result.deinit();
             var list = std.ArrayList(Instance).empty;
-            defer list.deinit(allocator);
+            errdefer {
+                for (list.items) |*item| item.deinit(allocator);
+                list.deinit(allocator);
+            }
             while (result.next()) {
                 if (result.getCurrentRowMap()) |row| try list.append(allocator, try mapFromRow(allocator, row));
             }
@@ -184,19 +178,19 @@ pub fn ModelWithPK(comptime T: type, comptime table_name: []const u8, comptime p
         }
 
         pub fn deleteById(db: *DB, id: i64) !void {
-            const sql = try std.fmt.allocPrintSentinel(db.allocator, "DELETE FROM {s} WHERE " ++ pk_name ++ " = $1", .{table_name}, 0);
-            defer db.allocator.free(sql);
-            try db.execParams(sql, &.{SqlParam{ .int = id }});
+            try db.execParams(sql_delete_by_id, &.{SqlParam{ .int = id }});
         }
 
-        /// Paginated query with LIMIT and OFFSET. page must be >= 1.
+        /// Paginated query with LIMIT and OFFSET. Clamps `page < 1` or
+        /// `page_size == 0` to `1` and guards against offset overflow so
+        /// untrusted query parameters can never trigger an assert/overflow panic.
         pub fn paginate(db: *DB, page: usize, page_size: usize, allocator: std.mem.Allocator) ![]Instance {
-            std.debug.assert(page >= 1);
-            std.debug.assert(page_size > 0);
-            const offset = (page - 1) * page_size;
-            const sql = try std.fmt.allocPrintSentinel(allocator, "SELECT * FROM {s} LIMIT $1 OFFSET $2", .{table_name}, 0);
-            defer allocator.free(sql);
-            var result = try db.queryParams(sql, &.{ SqlParam{ .int = @intCast(page_size) }, SqlParam{ .int = @intCast(offset) } });
+            const safe_page = if (page < 1) 1 else page;
+            const safe_size = if (page_size < 1) 1 else page_size;
+            const offset = std.math.mul(usize, safe_page - 1, safe_size) catch return error.InvalidPagination;
+            const limit_i64 = std.math.cast(i64, safe_size) orelse return error.InvalidPagination;
+            const offset_i64 = std.math.cast(i64, offset) orelse return error.InvalidPagination;
+            var result = try db.queryParams(sql_paginate, &.{ SqlParam{ .int = limit_i64 }, SqlParam{ .int = offset_i64 } });
             defer result.deinit();
             var list = std.ArrayList(Instance).empty;
             errdefer {
@@ -222,9 +216,7 @@ pub fn ModelWithPK(comptime T: type, comptime table_name: []const u8, comptime p
         }
 
         pub fn count(db: *DB) !i64 {
-            const sql = try std.fmt.allocPrintSentinel(db.allocator, "SELECT COUNT(*) FROM {s}", .{table_name}, 0);
-            defer db.allocator.free(sql);
-            var result = try db.query(sql);
+            var result = try db.query(sql_count);
             defer result.deinit();
             if (result.next()) {
                 if (try result.getInt(0)) |c| return c;
@@ -387,18 +379,19 @@ pub fn QueryBuilder(comptime M: type, comptime table_name: []const u8) type {
             self.order_by = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ col, dir });
         }
 
-        /// Set LIMIT/OFFSET from 1-based page number.
+        /// Set LIMIT/OFFSET from 1-based page number. Clamps `page_num < 1`
+        /// and `size == 0` to `1` and saturates offset on multiplication overflow.
         pub fn page(self: *Self, page_num: usize, size: usize) void {
-            std.debug.assert(page_num >= 1);
-            std.debug.assert(size > 0);
-            self.limit = size;
-            self.offset = (page_num - 1) * size;
+            const safe_page = if (page_num < 1) 1 else page_num;
+            const safe_size = if (size < 1) 1 else size;
+            self.limit = safe_size;
+            self.offset = (safe_page - 1) *| safe_size;
         }
 
         /// Run the query and materialize `[]Instance`. Caller owns the slice;
         /// each `Instance` must be `deinit`ed and the slice freed.
         pub fn list(self: *Self, out_allocator: std.mem.Allocator) ![]Instance {
-            const sql = try self.buildSql(out_allocator, "SELECT * FROM " ++ table_name);
+            const sql = try self.buildSql(out_allocator, "SELECT * FROM " ++ table_name, true);
             defer out_allocator.free(sql);
             var result = try self.db.queryParams(sql, self.params.items);
             defer result.deinit();
@@ -413,9 +406,9 @@ pub fn QueryBuilder(comptime M: type, comptime table_name: []const u8) type {
             return rows.toOwnedSlice(out_allocator);
         }
 
-        /// Total rows matching the current WHERE (ignores ORDER BY / LIMIT).
+        /// Total rows matching the current WHERE (ignores ORDER BY / LIMIT / OFFSET).
         pub fn count(self: *Self) !i64 {
-            const sql = try self.buildSql(self.allocator, "SELECT COUNT(*) FROM " ++ table_name);
+            const sql = try self.buildSql(self.allocator, "SELECT COUNT(*) FROM " ++ table_name, false);
             defer self.allocator.free(sql);
             var result = try self.db.queryParams(sql, self.params.items);
             defer result.deinit();
@@ -428,10 +421,12 @@ pub fn QueryBuilder(comptime M: type, comptime table_name: []const u8) type {
         /// count() + page + list() in one call → `Page(Instance)`.
         /// Items carry heap strings; free via per-item `deinit` then `page.deinit()`.
         pub fn paginate(self: *Self, page_num: usize, size: usize, out_allocator: std.mem.Allocator) !Page(Instance) {
+            const safe_page = if (page_num < 1) 1 else page_num;
+            const safe_size = if (size < 1) 1 else size;
             const total = try self.count();
-            self.page(page_num, size);
+            self.page(safe_page, safe_size);
             const items = try self.list(out_allocator);
-            return Page(Instance).init(out_allocator, items, page_num, size, @intCast(total));
+            return Page(Instance).init(out_allocator, items, safe_page, safe_size, @intCast(total));
         }
 
         fn addClause(self: *Self, comptime col: []const u8, comptime op: []const u8, param: SqlParam) !void {
@@ -446,31 +441,30 @@ pub fn QueryBuilder(comptime M: type, comptime table_name: []const u8) type {
             try self.params.append(self.allocator, param);
         }
 
-        fn buildSql(self: *Self, out_allocator: std.mem.Allocator, comptime select: []const u8) ![:0]const u8 {
+        fn buildSql(self: *Self, out_allocator: std.mem.Allocator, comptime select: []const u8, include_order_and_paging: bool) ![:0]const u8 {
             var buf = std.ArrayList(u8).empty;
-            defer buf.deinit(out_allocator);
+            errdefer buf.deinit(out_allocator);
             try buf.appendSlice(out_allocator, select);
             if (self.where_buf.items.len > 0) {
                 try buf.appendSlice(out_allocator, " WHERE ");
                 try buf.appendSlice(out_allocator, self.where_buf.items);
             }
-            if (self.order_by) |o| {
-                try buf.appendSlice(out_allocator, " ORDER BY ");
-                try buf.appendSlice(out_allocator, o);
+            if (include_order_and_paging) {
+                if (self.order_by) |o| {
+                    try buf.appendSlice(out_allocator, " ORDER BY ");
+                    try buf.appendSlice(out_allocator, o);
+                }
+                var num_buf: [32]u8 = undefined;
+                if (self.limit) |l| {
+                    const frag = std.fmt.bufPrint(&num_buf, " LIMIT {d}", .{l}) catch unreachable;
+                    try buf.appendSlice(out_allocator, frag);
+                }
+                if (self.offset) |o| {
+                    const frag = std.fmt.bufPrint(&num_buf, " OFFSET {d}", .{o}) catch unreachable;
+                    try buf.appendSlice(out_allocator, frag);
+                }
             }
-            if (self.limit) |l| {
-                const frag = try std.fmt.allocPrint(out_allocator, " LIMIT {d}", .{l});
-                defer out_allocator.free(frag);
-                try buf.appendSlice(out_allocator, frag);
-            }
-            if (self.offset) |o| {
-                const frag = try std.fmt.allocPrint(out_allocator, " OFFSET {d}", .{o});
-                defer out_allocator.free(frag);
-                try buf.appendSlice(out_allocator, frag);
-            }
-            try buf.append(out_allocator, 0);
-            const s = try buf.toOwnedSlice(out_allocator);
-            return s[0 .. s.len - 1 :0];
+            return buf.toOwnedSliceSentinel(out_allocator, 0);
         }
 
         fn validateColumn(comptime col: []const u8) void {
@@ -652,4 +646,37 @@ test "query builder: paginate returns Page with totals" {
     try std.testing.expectEqual(@as(usize, 2), page.list.len);
     try std.testing.expectEqual(@as(usize, 5), page.total_row);
     try std.testing.expectEqual(@as(usize, 3), page.total_page);
+
+    // Calling count() AFTER page() / orderBy() must still return total matching
+    // rows (5), ignoring ORDER BY / LIMIT / OFFSET.
+    try q.orderBy("id", .desc);
+    try std.testing.expectEqual(@as(i64, 5), try q.count());
+}
+
+test "model: paginate clamps page=0/size=0 and rejects offset overflow" {
+    const a = std.testing.allocator;
+    var db = try DB.init(a, DBConfig.sqliteMemory());
+    defer db.destroy();
+    _ = try db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)");
+    const Item = struct { id: i64, name: []const u8 };
+    const ItemModel = Model(Item, "items");
+
+    var item1 = ItemModel.Instance{ .id = null, .data = .{ .id = 0, .name = "a" } };
+    try item1.insert(db);
+    var item2 = ItemModel.Instance{ .id = null, .data = .{ .id = 0, .name = "b" } };
+    try item2.insert(db);
+
+    // page=0, page_size=0 must clamp to (1, 1) instead of asserting/panicking.
+    const rows = try ItemModel.paginate(db, 0, 0, a);
+    defer {
+        for (rows) |*r| r.deinit(a);
+        a.free(rows);
+    }
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+
+    // Overflowing (page - 1) * page_size must return an error, not panic.
+    try std.testing.expectError(
+        error.InvalidPagination,
+        ItemModel.paginate(db, std.math.maxInt(usize), 2, a),
+    );
 }

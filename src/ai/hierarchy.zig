@@ -43,7 +43,7 @@ pub const HierarchyResult = struct {
 
     pub fn deinit(self: *HierarchyResult) void {
         for (self.tasks.items) |t| {
-            self.allocator.free(t.name);
+            if (t.name.len > 0) self.allocator.free(t.name);
             if (t.output.len > 0) self.allocator.free(t.output);
         }
         self.tasks.deinit(self.allocator);
@@ -93,17 +93,24 @@ pub const Hierarchy = struct {
         };
         errdefer result.deinit();
 
+        const wave_step = @max(self.max_parallel, 1);
         var wave_start: usize = 0;
-        while (wave_start < plan.items.len) : (wave_start += self.max_parallel) {
-            const wave_end = @min(plan.items.len, wave_start + self.max_parallel);
+        while (wave_start < plan.items.len) : (wave_start += wave_step) {
+            const wave_end = @min(plan.items.len, wave_start + wave_step);
             const wave_len = wave_end - wave_start;
 
             const states = try allocator.alloc(*TaskState, wave_len);
             defer allocator.free(states);
             var group = std.Io.Group.init;
             var spawned: usize = 0;
+            var consumed: usize = 0;
             errdefer {
-                for (states[0..spawned]) |st| allocator.destroy(st);
+                group.await(self.io) catch {};
+                for (states[consumed..spawned]) |st| {
+                    if (st.result.name.len > 0) allocator.free(st.result.name);
+                    if (st.result.output.len > 0) allocator.free(st.result.output);
+                    allocator.destroy(st);
+                }
             }
 
             for (plan.items[wave_start..wave_end], 0..) |task, i| {
@@ -124,6 +131,7 @@ pub const Hierarchy = struct {
             for (states) |st| {
                 try result.tasks.append(allocator, st.result);
                 allocator.destroy(st);
+                consumed += 1;
             }
         }
 
@@ -193,4 +201,10 @@ test "hierarchy surfaces partial failure" {
     try std.testing.expectEqual(Status.partial_failed, result.status);
     try std.testing.expectEqual(@as(usize, 2), result.tasks.items.len);
     try std.testing.expect(!result.tasks.items[1].ok);
+
+    // max_parallel = 0 must clamp to 1 instead of looping forever.
+    hierarchy.max_parallel = 0;
+    var r2 = try hierarchy.run(allocator, &ctx, "zero-parallel");
+    defer r2.deinit();
+    try std.testing.expectEqual(@as(usize, 2), r2.tasks.items.len);
 }

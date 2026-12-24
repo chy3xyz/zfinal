@@ -76,7 +76,8 @@ pub fn spawnSafe(allocator: std.mem.Allocator, comptime entry: Thread.EntryFn, a
             _ = entry(raw);
         }
     };
-    return std.Thread.spawn(allocator, Box.run, arg);
+    _ = allocator;
+    return std.Thread.spawn(.{}, Box.run, .{arg});
 }
 
 test "worker: spawn + join roundtrip" {

@@ -109,7 +109,7 @@ pub const RunAuditStore = struct {
             .{ .text = @tagName(entry.kind) },
             .{ .text = entry.status },
             if (entry.tenant_id) |t| .{ .int = t } else .null,
-            .{ .int = @intCast(entry.steps) },
+            .{ .int = @intCast(@min(entry.steps, @as(usize, std.math.maxInt(i64)))) },
             .{ .int = entry.duration_ms },
             .{ .int = entry.created_at_ms },
         };
@@ -138,10 +138,14 @@ pub const RunAuditStore = struct {
                 const et = e.tenant_id orelse continue;
                 if (et != tid) continue;
             }
+            const run_id_dup = try allocator.dupe(u8, e.run_id);
+            errdefer allocator.free(run_id_dup);
+            const status_dup = try allocator.dupe(u8, e.status);
+            errdefer allocator.free(status_dup);
             try out.append(allocator, .{
-                .run_id = try allocator.dupe(u8, e.run_id),
+                .run_id = run_id_dup,
                 .kind = e.kind,
-                .status = try allocator.dupe(u8, e.status),
+                .status = status_dup,
                 .tenant_id = e.tenant_id,
                 .steps = e.steps,
                 .duration_ms = e.duration_ms,
@@ -176,12 +180,17 @@ pub const RunAuditStore = struct {
             const steps = row.getInt(4) catch null;
             const dur = row.getInt(5) catch null;
             const created = row.getInt(6) catch null;
+            const run_id_dup = try allocator.dupe(u8, run_id);
+            errdefer allocator.free(run_id_dup);
+            const status_dup = try allocator.dupe(u8, status);
+            errdefer allocator.free(status_dup);
+            const clamped_steps: usize = if (steps) |s| (if (s > 0) @intCast(s) else 0) else 0;
             try out.append(allocator, .{
-                .run_id = try allocator.dupe(u8, run_id),
+                .run_id = run_id_dup,
                 .kind = std.meta.stringToEnum(RunKind, kind_s) orelse .agent,
-                .status = try allocator.dupe(u8, status),
+                .status = status_dup,
                 .tenant_id = tenant,
-                .steps = @intCast(steps orelse 0),
+                .steps = clamped_steps,
                 .duration_ms = dur orelse 0,
                 .created_at_ms = created orelse 0,
             });
@@ -197,7 +206,7 @@ pub const RunAuditStore = struct {
             }
             entries.deinit(allocator);
         }
-        try self.list(allocator, &entries, null, null, self.count);
+        try self.list(allocator, &entries, null, null, self.entries.len);
 
         var buf = std.ArrayList(u8).empty;
         errdefer buf.deinit(allocator);
@@ -240,7 +249,11 @@ fn appendJsonEscaped(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, s: [
             '\n' => try buf.appendSlice(allocator, "\\n"),
             '\r' => try buf.appendSlice(allocator, "\\r"),
             '\t' => try buf.appendSlice(allocator, "\\t"),
-            else => try buf.append(allocator, c),
+            else => if (c < 0x20) {
+                try buf.print(allocator, "\\u00{x:0>2}", .{c});
+            } else {
+                try buf.append(allocator, c);
+            },
         }
     }
 }

@@ -110,13 +110,15 @@ pub const CurlAiClient = struct {
 
         const choice = if (parsed.value.choices.len > 0) parsed.value.choices[0] else return error.NoChoice;
         const content = try allocator.dupe(u8, choice.message.content);
+        errdefer allocator.free(content);
 
+        const usage = parsed.value.usage;
         return .{
             .content = content,
             .model_name = if (parsed.value.model) |m| try allocator.dupe(u8, m) else null,
-            .prompt_tokens = parsed.value.usage.?.prompt_tokens orelse 0,
-            .completion_tokens = parsed.value.usage.?.completion_tokens orelse 0,
-            .total_tokens = parsed.value.usage.?.total_tokens orelse 0,
+            .prompt_tokens = if (usage) |u| u.prompt_tokens orelse 0 else 0,
+            .completion_tokens = if (usage) |u| u.completion_tokens orelse 0 else 0,
+            .total_tokens = if (usage) |u| u.total_tokens orelse 0 else 0,
         };
     }
 
@@ -145,27 +147,34 @@ pub const CurlAiClient = struct {
         const auth_hdr = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{api_key});
         defer allocator.free(auth_hdr);
 
-        const sh_cmd = try std.mem.concat(allocator, u8, &.{
-            \\ printf '%s' '
-            ,
-            body,
-            \\ ' > /tmp/aichat_req.json && curl -s --compressed -XPOST 
-            ,
-            full_url,
-            \\ -H 'Content-Type: application/json' -H '
-            ,
-            auth_hdr,
-            \\ ' -d @/tmp/aichat_req.json -m 120 -k
-        });
-        defer allocator.free(sh_cmd);
-
+        // Pass arguments directly to curl via argv (no shell interpolation,
+        // no shared /tmp file race, no `-k` TLS verification bypass).
         const run_result = std.process.run(allocator, io_instance.io, .{
-            .argv = &.{ "sh", "-c", sh_cmd },
+            .argv = &.{
+                "curl",
+                "-s",
+                "--compressed",
+                "-X",
+                "POST",
+                full_url,
+                "-H",
+                "Content-Type: application/json",
+                "-H",
+                auth_hdr,
+                "--data-raw",
+                body,
+                "--max-time",
+                "120",
+            },
         }) catch return error.ConnectionFailed;
 
         defer {
             allocator.free(run_result.stdout);
             allocator.free(run_result.stderr);
+        }
+
+        if (run_result.term != .exited or run_result.term.exited != 0) {
+            return error.ConnectionFailed;
         }
 
         var tokens = std.ArrayList([]const u8).empty;
@@ -194,7 +203,9 @@ pub const CurlAiClient = struct {
                     if (parsed_token.value.choices.len > 0 and
                         parsed_token.value.choices[0].delta.content != null)
                     {
-                        try tokens.append(allocator, try allocator.dupe(u8, parsed_token.value.choices[0].delta.content.?));
+                        const tok = try allocator.dupe(u8, parsed_token.value.choices[0].delta.content.?);
+                        errdefer allocator.free(tok);
+                        try tokens.append(allocator, tok);
                     }
                 }
             }
@@ -223,22 +234,24 @@ fn postJsonCurl(
     const auth_hdr = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{api_key});
     defer allocator.free(auth_hdr);
 
-    const sh_cmd = try std.mem.concat(allocator, u8, &.{
-        \\ curl -s -XPOST 
-        ,
-        url,
-        \\ -H 'Content-Type: application/json' -H '
-        ,
-        auth_hdr,
-        \\ ' -d '
-        ,
-        body,
-        \\ ' --max-time 15 -k
-    });
-    defer allocator.free(sh_cmd);
-
+    // Direct argv execution — prevents shell injection via user message content
+    // and enforces TLS certificate verification (no `-k`).
     const result = std.process.run(allocator, io_instance.io, .{
-        .argv = &.{ "sh", "-c", sh_cmd },
+        .argv = &.{
+            "curl",
+            "-s",
+            "-X",
+            "POST",
+            url,
+            "-H",
+            "Content-Type: application/json",
+            "-H",
+            auth_hdr,
+            "--data-raw",
+            body,
+            "--max-time",
+            "15",
+        },
     }) catch return error.ConnectionFailed;
 
     return .{

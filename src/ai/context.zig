@@ -68,12 +68,18 @@ pub const ContextManager = struct {
             if (older.len > 0) {
                 var new_summary: []const u8 = "";
                 try sf(allocator, older, &new_summary);
+                var owns_new = true;
+                errdefer if (owns_new and new_summary.len > 0) allocator.free(new_summary);
                 const merged = if (summary.*) |s| blk: {
                     const m = try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ s, new_summary });
+                    owns_new = false;
                     allocator.free(new_summary);
                     allocator.free(s);
                     break :blk m;
-                } else new_summary;
+                } else blk: {
+                    owns_new = false;
+                    break :blk new_summary;
+                };
                 summary.* = merged;
                 try out.append(allocator, .{ .role = "system", .content = merged });
             }

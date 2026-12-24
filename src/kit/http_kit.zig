@@ -18,23 +18,20 @@ pub const HttpKit = struct {
         pub const zip = "application/zip";
     };
 
-    /// 根据文件扩展名获取 MIME 类型
+    /// 根据文件扩展名获取 MIME 类型（零分配）
     pub fn getMimeType(ext: []const u8) []const u8 {
-        const lower = std.ascii.allocLowerString(std.heap.page_allocator, ext) catch return MimeType.text;
-        defer std.heap.page_allocator.free(lower);
-
-        if (std.mem.eql(u8, lower, "html") or std.mem.eql(u8, lower, "htm")) return MimeType.html;
-        if (std.mem.eql(u8, lower, "json")) return MimeType.json;
-        if (std.mem.eql(u8, lower, "xml")) return MimeType.xml;
-        if (std.mem.eql(u8, lower, "txt")) return MimeType.text;
-        if (std.mem.eql(u8, lower, "css")) return MimeType.css;
-        if (std.mem.eql(u8, lower, "js")) return MimeType.javascript;
-        if (std.mem.eql(u8, lower, "png")) return MimeType.png;
-        if (std.mem.eql(u8, lower, "jpg") or std.mem.eql(u8, lower, "jpeg")) return MimeType.jpg;
-        if (std.mem.eql(u8, lower, "gif")) return MimeType.gif;
-        if (std.mem.eql(u8, lower, "svg")) return MimeType.svg;
-        if (std.mem.eql(u8, lower, "pdf")) return MimeType.pdf;
-        if (std.mem.eql(u8, lower, "zip")) return MimeType.zip;
+        if (std.ascii.eqlIgnoreCase(ext, "html") or std.ascii.eqlIgnoreCase(ext, "htm")) return MimeType.html;
+        if (std.ascii.eqlIgnoreCase(ext, "json")) return MimeType.json;
+        if (std.ascii.eqlIgnoreCase(ext, "xml")) return MimeType.xml;
+        if (std.ascii.eqlIgnoreCase(ext, "txt")) return MimeType.text;
+        if (std.ascii.eqlIgnoreCase(ext, "css")) return MimeType.css;
+        if (std.ascii.eqlIgnoreCase(ext, "js")) return MimeType.javascript;
+        if (std.ascii.eqlIgnoreCase(ext, "png")) return MimeType.png;
+        if (std.ascii.eqlIgnoreCase(ext, "jpg") or std.ascii.eqlIgnoreCase(ext, "jpeg")) return MimeType.jpg;
+        if (std.ascii.eqlIgnoreCase(ext, "gif")) return MimeType.gif;
+        if (std.ascii.eqlIgnoreCase(ext, "svg")) return MimeType.svg;
+        if (std.ascii.eqlIgnoreCase(ext, "pdf")) return MimeType.pdf;
+        if (std.ascii.eqlIgnoreCase(ext, "zip")) return MimeType.zip;
 
         return MimeType.text;
     }

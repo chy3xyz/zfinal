@@ -123,8 +123,17 @@ pub const SqlTemplateManager = struct {
 
     /// 添加模板
     pub fn add(self: *SqlTemplateManager, name: []const u8, template: []const u8) !void {
-        const name_copy = try self.allocator.dupe(u8, name);
         const template_copy = try self.allocator.dupe(u8, template);
+        errdefer self.allocator.free(template_copy);
+
+        if (self.templates.getEntry(name)) |entry| {
+            self.allocator.free(entry.value_ptr.*);
+            entry.value_ptr.* = template_copy;
+            return;
+        }
+
+        const name_copy = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(name_copy);
         try self.templates.put(name_copy, template_copy);
     }
 
@@ -170,4 +179,12 @@ test "sql template manager" {
 
     try std.testing.expectEqualStrings("SELECT * FROM users WHERE id = ?", result.sql);
     try std.testing.expectEqual(@as(i64, 123), result.params[0].int);
+
+    // Overwriting an existing template name must free the old template without leaking.
+    try manager.add("find_user", "SELECT id, name FROM users WHERE id = {id}");
+    const updated = try manager.render("find_user", .{ .id = 456 });
+    defer allocator.free(updated.sql);
+    defer allocator.free(updated.params);
+    try std.testing.expectEqualStrings("SELECT id, name FROM users WHERE id = ?", updated.sql);
+    try std.testing.expectEqual(@as(i64, 456), updated.params[0].int);
 }

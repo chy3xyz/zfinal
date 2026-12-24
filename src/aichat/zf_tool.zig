@@ -29,7 +29,13 @@ pub const ZfTool = struct {
         };
 
         var tables: [16]Table = undefined;
+        var fields_storage: [16][32]Field = undefined;
         var tables_count: usize = 0;
+        defer {
+            for (tables[0..tables_count]) |t| {
+                self.allocator.free(t.pascal_name);
+            }
+        }
 
         // Parse CREATE TABLE statements. Naive but covers 95% of cases.
         var i: usize = 0;
@@ -49,8 +55,8 @@ pub const ZfTool = struct {
             const raw_name = std.mem.trim(u8, sql[name_start..open_paren], " \n\t`\"");
             if (tables_count >= tables.len) break;
 
-            // Parse fields
-            var fields: [32]Field = undefined;
+            // Parse fields into per-table storage so earlier tables' slices remain valid.
+            const fields = &fields_storage[tables_count];
             var fields_count: usize = 0;
             const body = sql[open_paren + 1 .. close_paren];
             var field_iter = std.mem.splitScalar(u8, body, ',');
@@ -155,11 +161,7 @@ pub const ZfTool = struct {
         }
         try buf.appendSlice(self.allocator, "\n  ]");
         try buf.appendSlice(self.allocator, "\n}\n");
-        const out = try buf.toOwnedSlice(self.allocator);
-        for (tables[0..tables_count]) |t| {
-            self.allocator.free(t.pascal_name);
-        }
-        return out;
+        return try buf.toOwnedSlice(self.allocator);
     }
 
     /// Parse a `.zent` DSL or zent JSON schema and return the same
@@ -479,7 +481,9 @@ fn appendJsonString(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), s: []
             '\n' => try buf.appendSlice(allocator, "\\n"),
             '\r' => try buf.appendSlice(allocator, "\\r"),
             '\t' => try buf.appendSlice(allocator, "\\t"),
-            else => {
+            else => if (c < 0x20) {
+                try buf.print(allocator, "\\u00{x:0>2}", .{c});
+            } else {
                 const ch: [1]u8 = .{c};
                 try buf.appendSlice(allocator, &ch);
             },
@@ -517,6 +521,10 @@ test "ZfTool.manifestFromSql: multi-table" {
     defer allocator.free(manifest);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"name\": \"users\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"name\": \"posts\"") != null);
+    // Regression: earlier table's fields must not be overwritten by later table's fields.
+    try std.testing.expect(std.mem.indexOf(u8, manifest, "\"name\": \"name\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, manifest, "\"name\": \"user_id\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, manifest, "\"name\": \"body\"") != null);
 }
 
 test "ZfTool.manifestFromZent: DSL" {

@@ -23,13 +23,7 @@ pub fn writeFile(dir: std.Io.Dir, path: []const u8, content: []const u8) !void {
 }
 
 pub fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    var f = try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer f.close(io);
-    const stat = try f.stat(io);
-    const buf = try allocator.alloc(u8, @intCast(stat.size));
-    const chunks = [_][]u8{buf};
-    _ = try f.readStreaming(io, &chunks);
-    return buf;
+    return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited);
 }
 
 pub fn capitalizeOwned(allocator: std.mem.Allocator, str: []const u8) ![]const u8 {
@@ -87,6 +81,7 @@ pub fn ensureDir(allocator: std.mem.Allocator, path: []const u8) !void {
 
 pub fn pascalCaseConvert(allocator: std.mem.Allocator, name: []const u8) ![]const u8 {
     var result = std.ArrayList(u8).empty;
+    errdefer result.deinit(allocator);
     var cap = true;
     for (name) |c| {
         if (c == '_' or c == '-') {

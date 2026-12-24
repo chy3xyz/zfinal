@@ -8,12 +8,13 @@ const Table = @import("codegen").Table;
 pub const Dsn = struct {
     user: []const u8 = "",
     password: []const u8 = "",
-    host: []const u8 = "localhost",
+    host: []const u8 = "",
     port: u16 = 5432,
     dbname: []const u8 = "",
 
     pub fn parse(allocator: std.mem.Allocator, url: []const u8) !Dsn {
         var dsn = Dsn{};
+        errdefer dsn.deinit(allocator);
         var rest = url;
 
         // Strip scheme
@@ -52,22 +53,43 @@ pub const Dsn = struct {
             dsn.dbname = try allocator.dupe(u8, rest);
         }
 
+        if (dsn.host.len == 0) {
+            dsn.host = try allocator.dupe(u8, "localhost");
+        }
+
         return dsn;
     }
 
     pub fn deinit(self: *Dsn, allocator: std.mem.Allocator) void {
         if (self.user.len > 0) allocator.free(self.user);
         if (self.password.len > 0) allocator.free(self.password);
-        if (self.host.len > 0 and !std.mem.eql(u8, self.host, "localhost")) allocator.free(self.host);
+        if (self.host.len > 0) allocator.free(self.host);
         if (self.dbname.len > 0) allocator.free(self.dbname);
+        self.* = .{};
     }
 };
 
+fn dupeZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
+    const z = try allocator.allocSentinel(u8, s.len, 0);
+    @memcpy(z, s);
+    return z;
+}
+
 /// Connect to PostgreSQL and introspect schema via information_schema.
 pub fn extractFromDb(allocator: std.mem.Allocator, dsn: Dsn) !std.ArrayList(Table) {
-    // Build PQconninfo
-    const port_str = try std.fmt.allocPrint(allocator, "{d}", .{dsn.port});
-    defer allocator.free(port_str);
+    // Build NUL-terminated parameters for libpq C API
+    const host_z = try dupeZ(allocator, if (dsn.host.len > 0) dsn.host else "localhost");
+    defer allocator.free(host_z);
+    const port_tmp = try std.fmt.allocPrint(allocator, "{d}", .{dsn.port});
+    defer allocator.free(port_tmp);
+    const port_z = try dupeZ(allocator, port_tmp);
+    defer allocator.free(port_z);
+    const db_z = try dupeZ(allocator, dsn.dbname);
+    defer allocator.free(db_z);
+    const user_z = try dupeZ(allocator, if (dsn.user.len > 0) dsn.user else "postgres");
+    defer allocator.free(user_z);
+    const pass_z = try dupeZ(allocator, dsn.password);
+    defer allocator.free(pass_z);
 
     const keywords = [_][*c]const u8{
         "host", "port",     "dbname",
@@ -75,8 +97,8 @@ pub fn extractFromDb(allocator: std.mem.Allocator, dsn: Dsn) !std.ArrayList(Tabl
         null,
     };
     const values = [_][*c]const u8{
-        @ptrCast(dsn.host.ptr),                                                 @ptrCast(port_str.ptr),                                                 @ptrCast(dsn.dbname.ptr),
-        if (dsn.user.len > 0) @ptrCast(dsn.user.ptr) else @ptrCast("postgres"), if (dsn.password.len > 0) @ptrCast(dsn.password.ptr) else @ptrCast(""), "5",
+        host_z.ptr, port_z.ptr, db_z.ptr,
+        user_z.ptr, pass_z.ptr, "5",
         null,
     };
 
@@ -104,28 +126,45 @@ pub fn extractFromDb(allocator: std.mem.Allocator, dsn: Dsn) !std.ArrayList(Tabl
     }
 
     var tables = std.ArrayList(Table).empty;
+    errdefer {
+        for (tables.items) |*t| t.deinit();
+        tables.deinit(allocator);
+    }
     const n_tables = c.PQntuples(table_res);
 
     for (0..@intCast(n_tables)) |i| {
         const table_name_raw = c.PQgetvalue(table_res, @intCast(i), 0);
         const table_name = try allocator.dupe(u8, std.mem.span(table_name_raw));
+        errdefer allocator.free(table_name);
         const pascal_name = try toPascalCase(allocator, table_name);
+        errdefer allocator.free(pascal_name);
 
-        // PRAGMA-style: query columns via information_schema
+        // Escape single quotes in table_name and ensure NUL-termination for PQexec
+        const escaped_table = try escapeSqlLiteral(allocator, table_name);
+        defer allocator.free(escaped_table);
         const col_sql = try std.fmt.allocPrint(allocator,
             \\SELECT column_name, data_type, is_nullable, column_default,
             \\       CASE WHEN column_name = 'id' AND data_type = 'integer' THEN 'YES' ELSE 'NO' END as is_pk
             \\FROM information_schema.columns
             \\WHERE table_schema = 'public' AND table_name = '{s}'
             \\ORDER BY ordinal_position
-        , .{table_name});
+        , .{escaped_table});
         defer allocator.free(col_sql);
+        const col_sql_z = try dupeZ(allocator, col_sql);
+        defer allocator.free(col_sql_z);
 
-        const col_res = c.PQexec(conn, @ptrCast(col_sql.ptr));
+        const col_res = c.PQexec(conn, col_sql_z.ptr);
         defer c.PQclear(col_res);
-        // Hmm, PQexec expects null-terminated, let's use the col_sql as-is since allocPrint returns null-terminated in Zig
 
         var columns = std.ArrayList(Column).empty;
+        errdefer {
+            for (columns.items) |*col| {
+                allocator.free(col.name);
+                allocator.free(col.sql_type);
+                if (col.default_value) |dv| allocator.free(dv);
+            }
+            columns.deinit(allocator);
+        }
         const n_cols = c.PQntuples(col_res);
 
         for (0..@intCast(n_cols)) |j| {
@@ -135,6 +174,7 @@ pub fn extractFromDb(allocator: std.mem.Allocator, dsn: Dsn) !std.ArrayList(Tabl
             const default_raw = c.PQgetvalue(col_res, @intCast(j), 3);
 
             const col_name = try allocator.dupe(u8, std.mem.span(col_name_raw));
+            errdefer allocator.free(col_name);
             const pg_type = std.mem.span(col_type_raw);
             const is_nullable = std.mem.eql(u8, std.mem.span(nullable_raw), "YES");
             const is_pk = std.mem.eql(u8, col_name, "id"); // Heuristic — real PK check would need pg_constraint
@@ -144,10 +184,11 @@ pub fn extractFromDb(allocator: std.mem.Allocator, dsn: Dsn) !std.ArrayList(Tabl
                 try allocator.dupe(u8, std.mem.span(default_raw))
             else
                 null;
+            errdefer if (default_val) |dv| allocator.free(dv);
 
-            // Map PG type to Zig type label
-            const zig_type = mapPgType(allocator, pg_type) catch "[]const u8";
-            defer allocator.free(zig_type);
+            // Map PG type to SQL type label owned by Column (freed by Table.deinit)
+            const zig_type = try mapPgType(allocator, pg_type);
+            errdefer allocator.free(zig_type);
 
             try columns.append(allocator, .{
                 .name = col_name,
@@ -170,6 +211,16 @@ pub fn extractFromDb(allocator: std.mem.Allocator, dsn: Dsn) !std.ArrayList(Tabl
 
     std.debug.print("Extracted {d} tables from PostgreSQL\n", .{tables.items.len});
     return tables;
+}
+
+fn escapeSqlLiteral(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    for (s) |ch| {
+        if (ch == '\'') try out.append(allocator, '\'');
+        try out.append(allocator, ch);
+    }
+    return out.toOwnedSlice(allocator);
 }
 
 /// Map PostgreSQL type to Zig type label used by codegen.zigType().

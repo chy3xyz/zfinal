@@ -70,6 +70,8 @@ pub const StrKit = struct {
 
     /// 替换字符串
     pub fn replace(allocator: std.mem.Allocator, str: []const u8, old: []const u8, new: []const u8) ![]const u8 {
+        if (old.len == 0) return try allocator.dupe(u8, str);
+
         var result = std.ArrayList(u8).empty;
         defer result.deinit(allocator);
 
@@ -118,6 +120,11 @@ test "StrKit isBlank" {
     try std.testing.expect(StrKit.isBlank(""));
     try std.testing.expect(StrKit.isBlank("   "));
     try std.testing.expect(!StrKit.isBlank("hello"));
+
+    // Empty `old` must not hang in an infinite loop.
+    const unchanged = try StrKit.replace(std.testing.allocator, "abc", "", "x");
+    defer std.testing.allocator.free(unchanged);
+    try std.testing.expectEqualStrings("abc", unchanged);
 }
 
 test "StrKit split and join" {

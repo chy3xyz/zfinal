@@ -39,8 +39,10 @@ pub const TaskScheduler = struct {
     }
 
     pub fn scheduleFixedRate(self: *TaskScheduler, name: []const u8, interval_ms: u64, handler: Handler) !void {
+        const name_copy = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(name_copy);
         try self.fixed.append(self.allocator, .{
-            .name = try self.allocator.dupe(u8, name),
+            .name = name_copy,
             .interval_ms = interval_ms,
             .handler = handler,
             .fixed_delay = false,
@@ -48,8 +50,10 @@ pub const TaskScheduler = struct {
     }
 
     pub fn scheduleFixedDelay(self: *TaskScheduler, name: []const u8, interval_ms: u64, handler: Handler) !void {
+        const name_copy = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(name_copy);
         try self.fixed.append(self.allocator, .{
-            .name = try self.allocator.dupe(u8, name),
+            .name = name_copy,
             .interval_ms = interval_ms,
             .handler = handler,
             .fixed_delay = true,
@@ -61,9 +65,13 @@ pub const TaskScheduler = struct {
         self.cron.tick();
         const now = std.Io.Timestamp.now(io_instance.io, .real).toMilliseconds();
         for (self.fixed.items) |*t| {
-            if (t.last_run_ms == 0 or now - t.last_run_ms >= @as(i64, @intCast(t.interval_ms))) {
+            const interval_i64: i64 = @intCast(@min(t.interval_ms, @as(u64, std.math.maxInt(i64))));
+            if (t.last_run_ms == 0 or now - t.last_run_ms >= interval_i64) {
                 t.handler();
-                t.last_run_ms = now;
+                t.last_run_ms = if (t.fixed_delay)
+                    std.Io.Timestamp.now(io_instance.io, .real).toMilliseconds()
+                else
+                    now;
             }
         }
     }

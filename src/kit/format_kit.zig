@@ -32,15 +32,12 @@ pub const FormatKit = struct {
             try result.append(allocator, '-');
         }
 
-        var count: usize = 0;
-        var i: usize = num_str.len;
-        while (i > 0) {
-            i -= 1;
-            if (count > 0 and count % 3 == 0) {
-                try result.insert(allocator, 0, ',');
+        for (num_str, 0..) |ch, idx| {
+            const rem = num_str.len - idx;
+            if (idx > 0 and rem % 3 == 0) {
+                try result.append(allocator, ',');
             }
-            try result.insert(allocator, 0, num_str[i]);
-            count += 1;
+            try result.append(allocator, ch);
         }
 
         return result.toOwnedSlice(allocator);
@@ -48,7 +45,11 @@ pub const FormatKit = struct {
 
     /// 格式化百分比
     pub fn formatPercent(allocator: std.mem.Allocator, value: f64, precision: usize) ![]const u8 {
-        return try std.fmt.allocPrint(allocator, "{d:.{d}}%", .{ value * 100, precision });
+        var out = std.Io.Writer.Allocating.init(allocator);
+        defer out.deinit();
+        try out.writer.printFloat(value * 100.0, .{ .mode = .decimal, .precision = precision });
+        try out.writer.writeByte('%');
+        return out.toOwnedSlice();
     }
 
     /// 格式化持续时间
@@ -103,4 +104,12 @@ test "FormatKit formatNumber" {
     const num = try FormatKit.formatNumber(allocator, 1234567);
     defer allocator.free(num);
     try std.testing.expectEqualStrings("1,234,567", num);
+
+    const neg = try FormatKit.formatNumber(allocator, -1234567);
+    defer allocator.free(neg);
+    try std.testing.expectEqualStrings("-1,234,567", neg);
+
+    const pct = try FormatKit.formatPercent(allocator, 0.1234, 1);
+    defer allocator.free(pct);
+    try std.testing.expectEqualStrings("12.3%", pct);
 }

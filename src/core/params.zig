@@ -3,6 +3,7 @@ const std = @import("std");
 /// Parse query string into a StringHashMap
 pub fn parseQuery(allocator: std.mem.Allocator, query: []const u8) !std.StringHashMap([]const u8) {
     var params = std.StringHashMap([]const u8).init(allocator);
+    errdefer freeParams(allocator, &params);
     try parseQueryIntoAllocator(allocator, query, &params);
     return params;
 }

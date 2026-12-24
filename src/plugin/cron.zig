@@ -52,56 +52,46 @@ pub const CronExpression = struct {
         return cron;
     }
 
-    /// Parse a single cron field
+    /// Parse a single cron field (supports lists combining *, */n, n-m, n-m/k, n).
     fn parseField(field: []const u8, min: usize, max: usize, result: []bool) !void {
-        // Handle special cases
-        if (std.mem.eql(u8, field, "*")) {
-            var i: usize = min;
-            while (i <= max) : (i += 1) {
-                result[i] = true;
-            }
-            return;
-        }
+        if (field.len == 0) return error.InvalidCronExpression;
+        var list_it = std.mem.splitScalar(u8, field, ',');
+        var matched_any = false;
+        while (list_it.next()) |raw_item| {
+            if (raw_item.len == 0) return error.InvalidCronExpression;
 
-        // Handle step: */n
-        if (std.mem.startsWith(u8, field, "*/")) {
-            const step = try std.fmt.parseInt(usize, field[2..], 10);
-            if (step == 0) return error.InvalidStep;
-            var i: usize = min;
-            while (i <= max) : (i += step) {
-                result[i] = true;
+            var range_part = raw_item;
+            var step: usize = 1;
+            if (std.mem.indexOfScalar(u8, raw_item, '/')) |slash| {
+                range_part = raw_item[0..slash];
+                step = std.fmt.parseInt(usize, raw_item[slash + 1 ..], 10) catch return error.InvalidStep;
+                if (step == 0) return error.InvalidStep;
             }
-            return;
-        }
 
-        // Handle range: n-m
-        if (std.mem.indexOfScalar(u8, field, '-')) |dash_pos| {
-            const start = try std.fmt.parseInt(usize, field[0..dash_pos], 10);
-            const end = try std.fmt.parseInt(usize, field[dash_pos + 1 ..], 10);
+            var start: usize = min;
+            var end: usize = max;
+            if (std.mem.eql(u8, range_part, "*")) {
+                start = min;
+                end = max;
+            } else if (std.mem.indexOfScalar(u8, range_part, '-')) |dash| {
+                start = std.fmt.parseInt(usize, range_part[0..dash], 10) catch return error.InvalidCronExpression;
+                end = std.fmt.parseInt(usize, range_part[dash + 1 ..], 10) catch return error.InvalidCronExpression;
+                if (start < min or end > max or start > end) return error.InvalidCronExpression;
+            } else {
+                const val = std.fmt.parseInt(usize, range_part, 10) catch return error.InvalidCronExpression;
+                if (val < min or val > max) return error.InvalidCronExpression;
+                start = val;
+                end = if (std.mem.indexOfScalar(u8, raw_item, '/') != null) max else val;
+            }
+
             var i: usize = start;
-            while (i <= end and i <= max) : (i += 1) {
+            while (i <= end) {
                 result[i] = true;
+                matched_any = true;
+                i = std.math.add(usize, i, step) catch break;
             }
-            return;
         }
-
-        // Handle list: n,m
-        if (std.mem.indexOfScalar(u8, field, ',')) |_| {
-            var list_it = std.mem.splitScalar(u8, field, ',');
-            while (list_it.next()) |item| {
-                const val = try std.fmt.parseInt(usize, item, 10);
-                if (val >= min and val <= max) {
-                    result[val] = true;
-                }
-            }
-            return;
-        }
-
-        // Single value
-        const val = try std.fmt.parseInt(usize, field, 10);
-        if (val >= min and val <= max) {
-            result[val] = true;
-        }
+        if (!matched_any) return error.InvalidCronExpression;
     }
 
     /// Check if the cron expression matches the given time
@@ -132,14 +122,15 @@ pub const CronExpression = struct {
         return true;
     }
 
-    /// Get next run time after the given timestamp. Returns null if no match found.
+    /// Get next run time after the given timestamp. Returns null if no match found within 1 year.
     pub fn nextRun(self: *const Self, timestamp: i64) ?i64 {
+        if (!self.isValid()) return null;
         var ts = timestamp;
-        const max_iterations = 60 * 60 * 24 * 366; // Max 1 year ahead
+        const max_iterations: usize = 60 * 24 * 366; // Max 1 year ahead (in minutes)
 
         var iterations: usize = 0;
         while (iterations < max_iterations) : (iterations += 1) {
-            ts += 60; // Check every minute
+            ts = std.math.add(i64, ts, 60) catch return null;
             if (self.matches(ts)) return ts;
         }
 
@@ -191,14 +182,16 @@ pub const CronExpression = struct {
         return buf.toOwnedSlice(allocator);
     }
 
-    fn formatField(self: *Self, buf: *std.ArrayList(u8), allocator: std.mem.Allocator, field: []const bool) !void {
+    fn formatField(self: *const Self, buf: *std.ArrayList(u8), allocator: std.mem.Allocator, field: []const bool) !void {
         _ = self;
         var first = true;
+        var num_buf: [24]u8 = undefined;
         var i: usize = 0;
         while (i < field.len) : (i += 1) {
             if (field[i]) {
                 if (!first) try buf.append(allocator, ',');
-                try std.fmt.formatInt(i, 10, .lower, buf.writer(allocator));
+                const num = try std.fmt.bufPrint(&num_buf, "{d}", .{i});
+                try buf.appendSlice(allocator, num);
                 first = false;
             }
         }
@@ -227,10 +220,15 @@ pub const CronJob = struct {
         const now = TimeKit.now();
         const next_run = parsed.nextRun(now) orelse return error.InvalidCronExpression;
 
+        const name_copy = try allocator.dupe(u8, name);
+        errdefer allocator.free(name_copy);
+        const expr_copy = try allocator.dupe(u8, cron_expr);
+        errdefer allocator.free(expr_copy);
+
         return Self{
-            .name = try allocator.dupe(u8, name),
+            .name = name_copy,
             .schedule = parsed,
-            .schedule_str = cron_expr,
+            .schedule_str = expr_copy,
             .task = task,
             .last_run = 0,
             .next_run = next_run,
@@ -240,6 +238,7 @@ pub const CronJob = struct {
 
     pub fn deinit(self: *Self) void {
         self.allocator.free(self.name);
+        self.allocator.free(self.schedule_str);
     }
 
     /// Check if job should run now
@@ -290,10 +289,15 @@ pub const CronPlugin = struct {
         const now = TimeKit.now();
         const next_run = parsed.nextRun(now) orelse return error.InvalidCronExpression;
 
+        const name_copy = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(name_copy);
+        const expr_copy = try self.allocator.dupe(u8, cron_expr);
+        errdefer self.allocator.free(expr_copy);
+
         const job = CronJob{
-            .name = try self.allocator.dupe(u8, name),
+            .name = name_copy,
             .schedule = parsed,
-            .schedule_str = cron_expr,
+            .schedule_str = expr_copy,
             .task = task,
             .last_run = 0,
             .next_run = next_run,
@@ -316,10 +320,15 @@ pub const CronPlugin = struct {
         const now = TimeKit.now();
         const next_run = parsed.nextRun(now) orelse return error.InvalidCronExpression;
 
+        const name_copy = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(name_copy);
+        const expr_copy = try self.allocator.dupe(u8, cron_expr);
+        errdefer self.allocator.free(expr_copy);
+
         const job = CronJob{
-            .name = try self.allocator.dupe(u8, name),
+            .name = name_copy,
             .schedule = parsed,
-            .schedule_str = cron_expr,
+            .schedule_str = expr_copy,
             .ctx_task = task,
             .context = context,
             .last_run = 0,
@@ -337,9 +346,14 @@ pub const CronPlugin = struct {
     /// Caller owns the returned slice and each name string.
     pub fn listJobNames(self: *Self, allocator: std.mem.Allocator) ![][]const u8 {
         var names = try allocator.alloc([]const u8, self.jobs.items.len);
-        errdefer allocator.free(names);
+        var filled: usize = 0;
+        errdefer {
+            for (names[0..filled]) |n| allocator.free(n);
+            allocator.free(names);
+        }
         for (self.jobs.items, 0..) |job, i| {
             names[i] = try allocator.dupe(u8, job.name);
+            filled = i + 1;
         }
         return names;
     }
@@ -444,6 +458,18 @@ test "cron expression parse - list" {
 
 test "cron expression invalid" {
     const allocator = std.testing.allocator;
-    const result = CronExpression.parse(allocator, "invalid");
-    try std.testing.expectError(error.InvalidCronExpression, result);
+    try std.testing.expectError(error.InvalidCronExpression, CronExpression.parse(allocator, "invalid"));
+    // Out-of-range values & inverted ranges must be rejected instead of producing empty schedules
+    try std.testing.expectError(error.InvalidCronExpression, CronExpression.parse(allocator, "99 * * * *"));
+    try std.testing.expectError(error.InvalidCronExpression, CronExpression.parse(allocator, "0 0 0-5 * *"));
+    try std.testing.expectError(error.InvalidCronExpression, CronExpression.parse(allocator, "0 17-9 * * *"));
+    // Huge step must not overflow usize
+    const huge_step = try CronExpression.parse(allocator, "*/18446744073709551615 * * * *");
+    try std.testing.expect(huge_step.minutes[0]);
+    try std.testing.expect(!huge_step.minutes[1]);
+    // Combined list + range works and formats cleanly on Zig 0.17
+    const combo = try CronExpression.parse(allocator, "0,15-16 9 * * *");
+    const formatted = try combo.format(allocator);
+    defer allocator.free(formatted);
+    try std.testing.expect(std.mem.startsWith(u8, formatted, "0,15,16 9 "));
 }

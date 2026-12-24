@@ -165,3 +165,35 @@ test "saas-kit: metered billing — quota enforced" {
     const period = billing.currentPeriod(&period_buf);
     try std.testing.expectEqual(@as(i64, quota), try billing.getUsage(db, a, u.org_id.?, "todos", period));
 }
+
+test "saas-kit: resetPassword revokes existing refresh tokens" {
+    const a = std.testing.allocator;
+    var db = try openDb();
+    defer db.destroy();
+
+    const u = try auth.signUp(db, a, "reset@ex.com", "Reset", "password1", secret, 3600);
+    defer auth.freeAuthResult(a, u);
+    const noop_email = state.EmailSender{};
+    const raw_reset = (try auth.requestPasswordReset(db, a, "reset@ex.com", &noop_email)).?;
+    defer a.free(raw_reset);
+
+    try auth.resetPassword(db, a, raw_reset, "newpassword2");
+    // Old refresh token issued before password reset must be revoked.
+    try std.testing.expectError(error.Unauthorized, auth.refreshSession(db, a, u.refresh_token.?, secret, 3600));
+}
+
+test "saas-kit: verifyStripeSignature constant-time and multi-v1" {
+    const a = std.testing.allocator;
+    const util = @import("util.zig");
+    const wh_secret = "whsec_test_secret";
+    const payload = "{\"id\":\"evt_1\"}";
+    const sig_hex = try util.hmacSha256Hex(a, wh_secret, "1700000000.{\"id\":\"evt_1\"}");
+    defer a.free(sig_hex);
+
+    const hdr_multi = try std.fmt.allocPrint(a, "t=1700000000,v1=0000000000000000000000000000000000000000000000000000000000000000,v1={s}", .{sig_hex});
+    defer a.free(hdr_multi);
+    try std.testing.expect(try billing.verifyStripeSignature(a, wh_secret, payload, hdr_multi));
+
+    const hdr_bad = "t=1700000000,v1=deadbeef";
+    try std.testing.expect(!(try billing.verifyStripeSignature(a, wh_secret, payload, hdr_bad)));
+}

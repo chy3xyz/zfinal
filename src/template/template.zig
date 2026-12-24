@@ -46,9 +46,14 @@ pub const Template = struct {
         };
     }
 
-    /// Load template from file. Path must be relative and must not contain "..".
+    /// Load template from file. Path must be relative and must not contain "..", NUL, or backslash.
     pub fn loadFromFile(allocator: std.mem.Allocator, path: []const u8) !Template {
-        if (std.mem.indexOf(u8, path, "..") != null or path.len == 0 or path[0] == '/') return error.PathTraversal;
+        if (std.mem.indexOf(u8, path, "..") != null or
+            std.mem.indexOfAny(u8, path, &.{ 0, '\\' }) != null or
+            path.len == 0 or path[0] == '/')
+        {
+            return error.PathTraversal;
+        }
         const file = try std.Io.Dir.cwd().openFile(io_instance.io, path, .{});
         defer file.close(io_instance.io);
 
@@ -62,6 +67,7 @@ pub const Template = struct {
     /// Render template with data
     pub fn render(self: *Template, data: anytype) ![]const u8 {
         var engine = RenderEngine.init(self.allocator, self.content);
+        defer engine.deinit();
         return try engine.render(data);
     }
 
@@ -94,8 +100,14 @@ pub const TemplateManager = struct {
         self.allocator.free(self.template_dir);
     }
 
-    /// Load template from file
+    /// Load template from file (validates path stays within `template_dir`)
     pub fn load(self: *TemplateManager, name: []const u8) !void {
+        if (name.len == 0 or name[0] == '/' or
+            std.mem.indexOf(u8, name, "..") != null or
+            std.mem.indexOfAny(u8, name, &.{ 0, '\\' }) != null)
+        {
+            return error.PathTraversal;
+        }
         const path = try std.Io.Dir.path.join(self.allocator, &.{ self.template_dir, name });
         defer self.allocator.free(path);
 
@@ -103,31 +115,41 @@ pub const TemplateManager = struct {
         defer file.close(io_instance.io);
 
         const content = try readFileAlloc(self.allocator, file);
+        errdefer self.allocator.free(content);
+
+        if (self.templates.getPtr(name)) |existing| {
+            self.allocator.free(existing.*);
+            existing.* = content;
+            return;
+        }
         const name_copy = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(name_copy);
 
         try self.templates.put(name_copy, content);
     }
 
     /// Render template with data
     pub fn render(self: *TemplateManager, name: []const u8, data: anytype) ![]const u8 {
-        const content = self.templates.get(name) orelse {
+        const content = self.templates.get(name) orelse blk: {
             try self.load(name);
-            return self.render(name, data);
+            break :blk self.templates.get(name).?;
         };
 
         var engine = RenderEngine.init(self.allocator, content);
+        defer engine.deinit();
         engine.template_dir = self.template_dir;
         return try engine.render(data);
     }
 
     /// Render with layout support
     pub fn renderWithLayout(self: *TemplateManager, name: []const u8, layout: []const u8, data: anytype) ![]const u8 {
-        const content = self.templates.get(name) orelse {
+        const content = self.templates.get(name) orelse blk: {
             try self.load(name);
-            return self.renderWithLayout(name, layout, data);
+            break :blk self.templates.get(name).?;
         };
 
         var engine = RenderEngine.init(self.allocator, content);
+        defer engine.deinit();
         engine.template_dir = self.template_dir;
         engine.layout = layout;
         return try engine.render(data);
@@ -198,12 +220,10 @@ pub const RenderEngine = struct {
 
     /// Main render function
     pub fn render(self: *Self, data: anytype) ![]const u8 {
-        var result = std.ArrayList(u8).empty;
-        defer result.deinit(self.allocator);
-
         // Check for extends tag at the beginning
         const extends_name = try self.checkExtends();
         if (extends_name) |layout_name| {
+            defer self.allocator.free(layout_name);
             // Parse blocks from current template
             try self.parseBlocks(data);
 
@@ -212,6 +232,7 @@ pub const RenderEngine = struct {
             defer self.allocator.free(layout_content);
 
             var layout_engine = RenderEngine.init(self.allocator, layout_content);
+            defer layout_engine.deinitBlocks();
             layout_engine.template_dir = self.template_dir;
             // Transfer blocks: free empty layout_engine.blocks first, then take ownership
             layout_engine.deinitBlocks();
@@ -219,9 +240,7 @@ pub const RenderEngine = struct {
             // Reset self.blocks to empty so self.deinit() won't double-free
             self.blocks = std.StringHashMap([]const u8).init(self.allocator);
 
-            const render_result = try layout_engine.renderInternal(data);
-            defer layout_engine.deinitBlocks();
-            return render_result;
+            return try layout_engine.renderInternal(data);
         }
 
         return try self.renderInternal(data);
@@ -282,14 +301,17 @@ pub const RenderEngine = struct {
                 if (self.matchWord("block")) {
                     self.skipWhitespace();
                     const block_name = try self.parseIdentifier();
+                    defer self.allocator.free(block_name);
                     self.skipWhitespace();
                     if (!self.match("%}")) return error.ExpectedBlockEnd;
 
-                    // Capture block content
+                    // Capture block content (up to the opening `{%` of matching `{% endblock %}`)
                     const start = self.pos;
+                    var block_end: usize = self.pos;
                     var depth: usize = 1;
                     while (self.pos < self.source.len and depth > 0) {
                         if (self.source.len - self.pos >= 2 and std.mem.startsWith(u8, self.source[self.pos..], "{%")) {
+                            const tag_start = self.pos;
                             self.pos += 2;
                             self.skipWhitespace();
                             if (self.matchWord("block")) {
@@ -299,6 +321,7 @@ pub const RenderEngine = struct {
                                 if (depth == 0) {
                                     self.skipWhitespace();
                                     if (!self.match("%}")) return error.ExpectedEndBlock;
+                                    block_end = tag_start;
                                     break;
                                 }
                             }
@@ -306,11 +329,18 @@ pub const RenderEngine = struct {
                             self.pos += 1;
                         }
                     }
+                    if (depth > 0) return error.ExpectedEndBlock;
 
-                    const content = try self.allocator.dupe(u8, self.source[start..self.pos]);
-                    const name_copy = try self.allocator.dupe(u8, block_name);
-                    try self.blocks.put(name_copy, content);
-                    self.allocator.free(block_name);
+                    const content = try self.allocator.dupe(u8, self.source[start..block_end]);
+                    errdefer self.allocator.free(content);
+                    if (self.blocks.getPtr(block_name)) |existing| {
+                        self.allocator.free(existing.*);
+                        existing.* = content;
+                    } else {
+                        const name_copy = try self.allocator.dupe(u8, block_name);
+                        errdefer self.allocator.free(name_copy);
+                        try self.blocks.put(name_copy, content);
+                    }
                 } else {
                     self.skipTag();
                 }
@@ -378,6 +408,8 @@ pub const RenderEngine = struct {
         var depth: usize = 1;
         var has_else = false;
         var else_pos: usize = 0;
+        var else_body_start: usize = 0;
+        var endif_pos: usize = self.pos;
 
         while (self.pos < self.source.len and depth > 0) {
             if (self.source.len - self.pos >= 2 and std.mem.startsWith(u8, self.source[self.pos..], "{%")) {
@@ -388,15 +420,19 @@ pub const RenderEngine = struct {
                 if (self.matchWord("if")) {
                     depth += 1;
                 } else if (depth == 1 and self.matchWord("else")) {
+                    self.skipWhitespace();
+                    if (!self.match("%}")) return error.ExpectedIfEnd;
                     if (!has_else) {
                         has_else = true;
                         else_pos = tag_pos;
+                        else_body_start = self.pos;
                     }
                 } else if (self.matchWord("endif")) {
                     depth -= 1;
                     if (depth == 0) {
                         self.skipWhitespace();
                         if (!self.match("%}")) return error.ExpectedEndIf;
+                        endif_pos = tag_pos;
                         break;
                     }
                 }
@@ -407,28 +443,24 @@ pub const RenderEngine = struct {
 
         if (depth > 0) return error.UnclosedIf;
 
-        // Render appropriate branch
-        const end_pos = self.pos;
+        // Render appropriate branch (excluding `{% endif %}`)
         if (condition_result) {
-            const branch_end = if (has_else) else_pos else end_pos;
+            const branch_end = if (has_else) else_pos else endif_pos;
             var branch_engine = RenderEngine.init(self.allocator, self.source[if_start..branch_end]);
+            branch_engine.depth = self.depth + 1;
+            branch_engine.template_dir = self.template_dir;
             branch_engine.blocks = self.blocks;
             const branch_result = try branch_engine.renderInternal(data);
+            defer self.allocator.free(branch_result);
             try result.appendSlice(self.allocator, branch_result);
-            self.allocator.free(branch_result);
         } else if (has_else) {
-            const else_start = else_pos;
-            // Skip past {% else %}
-            var skip_pos = else_start;
-            skip_pos += 2; // {%
-            while (skip_pos < self.source.len and self.source[skip_pos] != '%') skip_pos += 1;
-            skip_pos += 2; // %}
-
-            var branch_engine = RenderEngine.init(self.allocator, self.source[skip_pos..end_pos]);
+            var branch_engine = RenderEngine.init(self.allocator, self.source[else_body_start..endif_pos]);
+            branch_engine.depth = self.depth + 1;
+            branch_engine.template_dir = self.template_dir;
             branch_engine.blocks = self.blocks;
             const branch_result = try branch_engine.renderInternal(data);
+            defer self.allocator.free(branch_result);
             try result.appendSlice(self.allocator, branch_result);
-            self.allocator.free(branch_result);
         }
     }
 
@@ -448,12 +480,14 @@ pub const RenderEngine = struct {
 
         if (!self.match("%}")) return error.ExpectedForEnd;
 
-        // Capture loop body
+        // Capture loop body (up to opening `{%` of matching `{% endfor %}`)
         const body_start = self.pos;
+        var body_end: usize = self.pos;
         var depth: usize = 1;
 
         while (self.pos < self.source.len and depth > 0) {
             if (self.source.len - self.pos >= 2 and std.mem.startsWith(u8, self.source[self.pos..], "{%")) {
+                const tag_pos = self.pos;
                 self.pos += 2;
                 self.skipWhitespace();
 
@@ -464,6 +498,7 @@ pub const RenderEngine = struct {
                     if (depth == 0) {
                         self.skipWhitespace();
                         if (!self.match("%}")) return error.ExpectedEndFor;
+                        body_end = tag_pos;
                         break;
                     }
                 }
@@ -473,7 +508,6 @@ pub const RenderEngine = struct {
         }
 
         if (depth > 0) return error.UnclosedFor;
-        const body_end = self.pos;
 
         // Try to iterate over collection
         try self.iterateCollection(data, collection_name, var_name, self.source[body_start..body_end], result);
@@ -497,8 +531,8 @@ pub const RenderEngine = struct {
         include_engine.template_dir = self.template_dir;
         include_engine.blocks = self.blocks;
         const include_result = try include_engine.renderInternal(data);
+        defer self.allocator.free(include_result);
         try result.appendSlice(self.allocator, include_result);
-        self.allocator.free(include_result);
     }
 
     /// Render block tag (for layouts)
@@ -513,10 +547,12 @@ pub const RenderEngine = struct {
         // Check if we have this block defined
         if (self.blocks.get(block_name)) |block_content| {
             var block_engine = RenderEngine.init(self.allocator, block_content);
+            block_engine.depth = self.depth + 1;
+            block_engine.template_dir = self.template_dir;
             block_engine.blocks = self.blocks;
             const block_result = try block_engine.renderInternal(.{});
+            defer self.allocator.free(block_result);
             try result.appendSlice(self.allocator, block_result);
-            self.allocator.free(block_result);
         }
 
         // Skip the default block content
@@ -543,10 +579,18 @@ pub const RenderEngine = struct {
     /// Load template file
     fn loadTemplateFile(self: *Self, name: []const u8) ![]const u8 {
         if (self.template_dir) |dir| {
-            // Prevent path traversal — resolved path must stay within template_dir
-            const resolved = try std.Io.Dir.path.resolve(self.allocator, &.{ dir, name });
+            if (name.len == 0 or std.mem.indexOfAny(u8, name, &.{ 0, '\\' }) != null) {
+                return error.PathTraversal;
+            }
+            // Prevent path traversal and sibling-prefix bypass ("views" vs "views_secret")
+            const norm_dir = try std.Io.Dir.path.resolve(self.allocator, &.{dir});
+            defer self.allocator.free(norm_dir);
+            const resolved = try std.Io.Dir.path.resolve(self.allocator, &.{ norm_dir, name });
             defer self.allocator.free(resolved);
-            if (!std.mem.startsWith(u8, resolved, dir) or resolved.len <= dir.len) {
+            const within = std.mem.startsWith(u8, resolved, norm_dir) and
+                resolved.len > norm_dir.len and
+                ((norm_dir.len > 0 and norm_dir[norm_dir.len - 1] == '/') or resolved[norm_dir.len] == '/');
+            if (!within) {
                 return error.PathTraversal;
             }
 
@@ -671,55 +715,66 @@ pub const RenderEngine = struct {
                 const CollectionT = @TypeOf(collection);
                 const collection_info = @typeInfo(CollectionT);
 
-                // Handle slices and arrays
-                if (collection_info == .pointer and collection_info.pointer.size == .slice) {
-                    const ChildT = collection_info.pointer.child;
-                    const child_info = @typeInfo(ChildT);
+                // Handle slices, arrays, and pointers-to-arrays (`&arr` / `arr[0..]`)
+                const elem_slice = switch (collection_info) {
+                    .pointer => |ptr| switch (ptr.size) {
+                        .slice => collection,
+                        .one => switch (@typeInfo(ptr.child)) {
+                            .array => collection[0..],
+                            else => return,
+                        },
+                        else => return,
+                    },
+                    .array => collection[0..],
+                    else => return,
+                };
+                const ChildT = @typeInfo(@TypeOf(elem_slice)).pointer.child;
+                const child_info = @typeInfo(ChildT);
 
-                    if (child_info == .@"struct") {
-                        for (collection) |item| {
-                            var item_engine = RenderEngine.init(self.allocator, body);
-                            item_engine.depth = self.depth + 1;
-                            item_engine.blocks = self.blocks;
-                            const item_result = try item_engine.renderInternal(item);
-                            try result.appendSlice(self.allocator, item_result);
-                            self.allocator.free(item_result);
-                        }
-                    } else {
-                        // Simple array (strings, ints, etc.) — render body with variable substitution.
-                        for (collection) |item| {
-                            const item_str = try self.formatValue(item);
-                            defer if (item_str) |s| self.allocator.free(s);
+                if (child_info == .@"struct") {
+                    for (elem_slice) |item| {
+                        var item_engine = RenderEngine.init(self.allocator, body);
+                        item_engine.depth = self.depth + 1;
+                        item_engine.template_dir = self.template_dir;
+                        item_engine.blocks = self.blocks;
+                        const item_result = try item_engine.renderInternal(item);
+                        defer self.allocator.free(item_result);
+                        try result.appendSlice(self.allocator, item_result);
+                    }
+                } else {
+                    // Simple array (strings, ints, etc.) — render body with variable substitution.
+                    for (elem_slice) |item| {
+                        const item_str = try self.formatValue(item);
+                        defer if (item_str) |s| self.allocator.free(s);
 
-                            const value = item_str orelse "";
+                        const value = item_str orelse "";
 
-                            // Render body by replacing {{ var_name }} with the item value
-                            var body_result = std.ArrayList(u8).empty;
-                            defer body_result.deinit(self.allocator);
+                        // Render body by replacing {{ var_name }} with the item value
+                        var body_result = std.ArrayList(u8).empty;
+                        defer body_result.deinit(self.allocator);
 
-                            var search_pos: usize = 0;
-                            while (search_pos < body.len) {
-                                if (std.mem.indexOfPos(u8, body, search_pos, "{{")) |start| {
-                                    try body_result.appendSlice(self.allocator, body[search_pos..start]);
-                                    const end = std.mem.indexOfPos(u8, body, start, "}}") orelse {
-                                        try body_result.appendSlice(self.allocator, body[search_pos..]);
-                                        break;
-                                    };
-                                    const found_name = std.mem.trim(u8, body[start + 2 .. end], &std.ascii.whitespace);
-                                    if (std.mem.eql(u8, found_name, var_name)) {
-                                        try body_result.appendSlice(self.allocator, value);
-                                    } else {
-                                        try body_result.appendSlice(self.allocator, body[start .. end + 2]);
-                                    }
-                                    search_pos = end + 2;
-                                } else {
+                        var search_pos: usize = 0;
+                        while (search_pos < body.len) {
+                            if (std.mem.indexOfPos(u8, body, search_pos, "{{")) |start| {
+                                try body_result.appendSlice(self.allocator, body[search_pos..start]);
+                                const end = std.mem.indexOfPos(u8, body, start, "}}") orelse {
                                     try body_result.appendSlice(self.allocator, body[search_pos..]);
                                     break;
+                                };
+                                const found_name = std.mem.trim(u8, body[start + 2 .. end], &std.ascii.whitespace);
+                                if (std.mem.eql(u8, found_name, var_name)) {
+                                    try body_result.appendSlice(self.allocator, value);
+                                } else {
+                                    try body_result.appendSlice(self.allocator, body[start .. end + 2]);
                                 }
+                                search_pos = end + 2;
+                            } else {
+                                try body_result.appendSlice(self.allocator, body[search_pos..]);
+                                break;
                             }
-
-                            try result.appendSlice(self.allocator, body_result.items);
                         }
+
+                        try result.appendSlice(self.allocator, body_result.items);
                     }
                 }
                 return;
@@ -831,7 +886,11 @@ pub const RenderEngine = struct {
         while (self.pos < self.source.len and !std.mem.startsWith(u8, self.source[self.pos..], "%}")) {
             self.pos += 1;
         }
-        self.pos += 2; // skip %}
+        if (self.pos + 2 <= self.source.len) {
+            self.pos += 2; // skip %}
+        } else {
+            self.pos = self.source.len;
+        }
     }
 
     /// Match string at current position
@@ -1009,4 +1068,20 @@ test "Template default and safe/raw markers stay unescaped" {
     defer allocator.free(result);
 
     try std.testing.expectEqualStrings("<b>hi</b>|<b>hi</b>|<b>hi</b>", result);
+}
+
+test "Template for loop excludes endfor tag and unclosed tag does not panic" {
+    const allocator = std.testing.allocator;
+    const items = [_][]const u8{ "a", "b" };
+    var tpl = Template.init(allocator, "{% for x in items %}[{{x}}]{% endfor %}");
+    const out = try tpl.render(.{ .items = items[0..] });
+    defer allocator.free(out);
+    // Previously emitted "[a]{% endfor %}[b]{% endfor %}" because body_end was after endfor!
+    try std.testing.expectEqualStrings("[a][b]", out);
+
+    // Unclosed unknown tag at EOF must not push pos past source.len
+    var unclosed = Template.init(allocator, "hi {% unknown");
+    const out2 = try unclosed.render(.{});
+    defer allocator.free(out2);
+    try std.testing.expectEqualStrings("hi ", out2);
 }

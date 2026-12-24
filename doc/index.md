@@ -3,7 +3,7 @@
 > **If you are an AI agent: read `.claude/skills/zfinal-onboarding.md` first.**  
 > **Best practices hub:** [best_practices.md](best_practices.md)
 
-**ZFinal** is a Zig web framework for APIs and BFFs: HTTP, ORM, CSRF, metrics, WebSocket, plus `zf` JSON codegen and `ai-edit-zone` markers. Current release: **v0.28.16**. Toolchain: **Zig 0.17.1** (`.zig-version`). Quality review: [zig017_quality_review.md](zig017_quality_review.md). Machine-oriented map: [`llms.txt`](../llms.txt). Public README + FAQ: [../README.md](../README.md).
+**ZFinal** is a Zig web framework for APIs and BFFs: HTTP, ORM, CSRF, metrics, WebSocket, plus `zf` JSON codegen and `ai-edit-zone` markers. Current release: **v0.28.17**. Toolchain: **Zig 0.17.1** (`.zig-version`). Quality review: [zig017_quality_review.md](zig017_quality_review.md). Machine-oriented map: [`llms.txt`](../llms.txt). Public README + FAQ: [../README.md](../README.md).
 
 ## Why ZFinal
 
@@ -68,7 +68,7 @@ Every page under `doc/` (46), grouped. The tables above are the recommended path
 - **CLI / codegen**: [zf_cli.md](zf_cli.md) · [zf_cli_updates.md](zf_cli_updates.md) · [codegen.md](codegen.md) · [aichat.md](aichat.md)
 - **Routing / HTTP**: [router.md](router.md) · [smart_routing.md](smart_routing.md) · [http_ergonomics.md](http_ergonomics.md) · [api_envelope.md](api_envelope.md) · [advanced.md](advanced.md) · [session.md](session.md)
 - **Data layer**: [database.md](database.md) · [db.md](db.md) · [zent.md](zent.md) · [zent-patterns.md](zent-patterns.md) · [zent-commerce-social.md](zent-commerce-social.md) · [performance_adr017.md](performance_adr017.md)
-- **Async / messaging / scale**: [outbox.md](outbox.md) · [bus.md](bus.md) · [nats.md](nats.md) · [robustmq.md](robustmq.md) · [websocket.md](websocket.md) · [oauth2.md](oauth2.md) · [reverse_proxy.md](reverse_proxy.md) · [scale_to_millions.md](scale_to_millions.md) · [progressive_architecture.md](progressive_architecture.md) · [perf_from_lighting.md](perf_from_lighting.md)
+- **Async / messaging / scale**: [outbox.md](outbox.md) · [bus.md](bus.md) · [nats.md](nats.md) · [robustmq.md](robustmq.md) · [websocket.md](websocket.md) · [oauth2.md](oauth2.md) · [reverse_proxy.md](reverse_proxy.md) · [scale_to_millions.md](scale_to_millions.md) · [progressive_architecture.md](progressive_architecture.md) · [perf_from_lighting.md](perf_from_lighting.md) · [http_concurrency.md](http_concurrency.md)
 - **Templates / admin / kits**: [htmx_template.md](htmx_template.md) · [admin_template.md](admin_template.md) · [kits.md](kits.md) · [module_marketplace.md](module_marketplace.md) · [saas_kit.md](saas_kit.md)
 - **AI runtime**: [ai.md](ai.md) · [ai_migration_prompts.md](ai_migration_prompts.md)
 - **Migration / comparisons**: [migration.md](migration.md) · [java_migration.md](java_migration.md) · [jfinal_comparison.md](jfinal_comparison.md) · [replicate_zfinal_in_java.md](replicate_zfinal_in_java.md) · [ZIG_016_UPGRADE.md](ZIG_016_UPGRADE.md)

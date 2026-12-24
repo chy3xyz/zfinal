@@ -53,8 +53,13 @@ pub fn buildSystemPromptWithDate(comptime custom: ?[]const u8, date: []const u8)
             date,
         }) catch return t;
     }
-    const buf: [512]u8 = undefined;
-    return std.fmt.bufPrint(&buf, types.SYSTEM_PROMPT_TEMPLATE, .{date}) catch types.DEFAULT_SYSTEM_PROMPT;
+    return std.mem.replaceOwned(
+        u8,
+        std.heap.page_allocator,
+        types.SYSTEM_PROMPT_TEMPLATE,
+        "%s",
+        date,
+    ) catch types.DEFAULT_SYSTEM_PROMPT;
 }
 
 pub fn buildStreamingRequestBody(
@@ -94,17 +99,16 @@ pub fn formatSSE(
     tokens: []const []const u8,
 ) ![]u8 {
     var combined = std.ArrayList(u8).empty;
-    defer combined.deinit(allocator);
+    errdefer combined.deinit(allocator);
 
     for (tokens) |token| {
-        const chunk = try std.fmt.allocPrint(
-            allocator,
-            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{s}\"}}}}]}}\n\n",
-            .{token},
-        );
-        errdefer allocator.free(chunk);
-        try combined.appendSlice(allocator, chunk);
-        allocator.free(chunk);
+        const json_payload = try std.json.Stringify.valueAlloc(allocator, .{
+            .choices = .{.{ .delta = .{ .content = token } }},
+        }, .{});
+        defer allocator.free(json_payload);
+        try combined.appendSlice(allocator, "data: ");
+        try combined.appendSlice(allocator, json_payload);
+        try combined.appendSlice(allocator, "\n\n");
     }
 
     try combined.appendSlice(allocator, "data: [DONE]\n\n");
@@ -112,11 +116,11 @@ pub fn formatSSE(
 }
 
 pub fn formatSSERaw(allocator: std.mem.Allocator, content: []const u8) ![]u8 {
-    return try std.fmt.allocPrint(
-        allocator,
-        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{s}\"}}}}]}}\n\ndata: [DONE]\n\n",
-        .{content},
-    );
+    const json_payload = try std.json.Stringify.valueAlloc(allocator, .{
+        .choices = .{.{ .delta = .{ .content = content } }},
+    }, .{});
+    defer allocator.free(json_payload);
+    return try std.fmt.allocPrint(allocator, "data: {s}\n\ndata: [DONE]\n\n", .{json_payload});
 }
 
 pub fn countTokensEst(tokens: []const []const u8) i64 {
@@ -145,22 +149,24 @@ pub fn chatSync(
     const auth_hdr = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{api_key});
     defer allocator.free(auth_hdr);
 
-    const sh_cmd = try std.mem.concat(allocator, u8, &.{
-        \\ curl -s -XPOST 
-        ,
-        full_url,
-        \\ -H 'Content-Type: application/json' -H '
-        ,
-        auth_hdr,
-        \\ ' -d '
-        ,
-        body,
-        \\ ' --max-time 15 -k
-    });
-    defer allocator.free(sh_cmd);
-
+    // Direct argv execution — prevents shell command injection via message body
+    // and preserves TLS certificate verification (no `-k`).
     const result = std.process.run(allocator, io_instance.io, .{
-        .argv = &.{ "sh", "-c", sh_cmd },
+        .argv = &.{
+            "curl",
+            "-s",
+            "-X",
+            "POST",
+            full_url,
+            "-H",
+            "Content-Type: application/json",
+            "-H",
+            auth_hdr,
+            "--data-raw",
+            body,
+            "--max-time",
+            "15",
+        },
     }) catch return error.ConnectionFailed;
 
     defer {
@@ -192,12 +198,14 @@ pub fn chatSync(
 
     const choice = if (parsed.value.choices.len > 0) parsed.value.choices[0] else return error.NoChoice;
     const content = try allocator.dupe(u8, choice.message.content);
+    errdefer allocator.free(content);
 
+    const usage = parsed.value.usage;
     return .{
         .content = content,
         .model_name = if (parsed.value.model) |m| try allocator.dupe(u8, m) else null,
-        .prompt_tokens = parsed.value.usage.?.prompt_tokens orelse 0,
-        .completion_tokens = parsed.value.usage.?.completion_tokens orelse 0,
-        .total_tokens = parsed.value.usage.?.total_tokens orelse 0,
+        .prompt_tokens = if (usage) |u| u.prompt_tokens orelse 0 else 0,
+        .completion_tokens = if (usage) |u| u.completion_tokens orelse 0 else 0,
+        .total_tokens = if (usage) |u| u.total_tokens orelse 0 else 0,
     };
 }

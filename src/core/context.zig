@@ -101,6 +101,9 @@ pub const Context = struct {
     /// Total response payload bytes written (compressed size when gzip applied).
     /// Filled by `render*` before `req.respond`; powers the access-log `bytes` field.
     response_bytes: usize = 0,
+    /// Heap-backed streaming buffer owned by `Context` for `renderSSE` so the
+    /// returned `std.http.BodyWriter` never dangles into a popped stack frame.
+    sse_buf: ?[]u8 = null,
 
     pub const CapturedResponse = struct {
         status: std.http.Status = .ok,
@@ -194,6 +197,8 @@ pub const Context = struct {
             }
             hm.deinit();
         }
+
+        if (self.sse_buf) |sb| self.allocator.free(sb);
     }
 
     /// Snapshot request headers into `header_map` (dup'd). Called by the
@@ -207,9 +212,16 @@ pub const Context = struct {
         var map = std.StringHashMap([]const u8).init(self.allocator);
         var it = self.req.iterateHeaders();
         while (it.next()) |header| {
-            const name = self.allocator.dupe(u8, header.name) catch break;
-            errdefer self.allocator.free(name);
             const value = self.allocator.dupe(u8, header.value) catch break;
+            if (map.getEntry(header.name)) |entry| {
+                self.allocator.free(entry.value_ptr.*);
+                entry.value_ptr.* = value;
+                continue;
+            }
+            const name = self.allocator.dupe(u8, header.name) catch {
+                self.allocator.free(value);
+                break;
+            };
             map.put(name, value) catch {
                 self.allocator.free(name);
                 self.allocator.free(value);
@@ -440,11 +452,16 @@ pub const Context = struct {
         return self.getPathParam(name);
     }
 
-    /// Wildcard path param with `..` rejection (and empty). Returns null if missing;
-    /// returns `error.InvalidWildcardPath` if unsafe.
+    /// Wildcard path param with `..`, backslash, NUL, and absolute/drive rejection.
+    /// Returns null if missing; returns `error.InvalidWildcardPath` if unsafe.
     pub fn wildcardPath(self: *Context, name: []const u8) !?[]const u8 {
         const value = self.getPathParam(name) orelse return null;
         if (value.len == 0) return error.InvalidWildcardPath;
+        if (std.mem.indexOfScalar(u8, value, 0) != null or
+            std.mem.indexOfScalar(u8, value, '\\') != null)
+        {
+            return error.InvalidWildcardPath;
+        }
         if (std.mem.eql(u8, value, "..") or std.mem.startsWith(u8, value, "../") or
             std.mem.endsWith(u8, value, "/..") or std.mem.indexOf(u8, value, "/../") != null)
         {
@@ -529,23 +546,43 @@ pub const Context = struct {
 
     // === Cookies ===
 
+    fn parseCookieSlice(cookies: *std.StringHashMap([]const u8), header_val: []const u8) !void {
+        var cookie_it = std.mem.splitScalar(u8, header_val, ';');
+        while (cookie_it.next()) |pair| {
+            const trimmed = std.mem.trim(u8, pair, " ");
+            if (std.mem.indexOfScalar(u8, trimmed, '=')) |eq_pos| {
+                const name = trimmed[0..eq_pos];
+                const value = trimmed[eq_pos + 1 ..];
+                try cookies.put(name, value);
+            }
+        }
+    }
+
     fn parseCookieHeader(self: *Context) !void {
         if (self.cookies != null) return;
 
         var cookies = std.StringHashMap([]const u8).init(self.allocator);
         errdefer cookies.deinit();
 
-        var it = self.req.iterateHeaders();
-        while (it.next()) |header| {
-            if (std.ascii.eqlIgnoreCase(header.name, "Cookie")) {
-                var cookie_it = std.mem.splitScalar(u8, header.value, ';');
-                while (cookie_it.next()) |pair| {
-                    const trimmed = std.mem.trim(u8, pair, " ");
-                    if (std.mem.indexOfScalar(u8, trimmed, '=')) |eq_pos| {
-                        const name = trimmed[0..eq_pos];
-                        const value = trimmed[eq_pos + 1 ..];
-                        try cookies.put(name, value);
-                    }
+        if (self.header_map) |*hm| {
+            var it = hm.iterator();
+            while (it.next()) |e| {
+                if (std.ascii.eqlIgnoreCase(e.key_ptr.*, "Cookie")) {
+                    try parseCookieSlice(&cookies, e.value_ptr.*);
+                }
+            }
+        } else if (self.mock_headers) |*mh| {
+            var it = mh.iterator();
+            while (it.next()) |e| {
+                if (std.ascii.eqlIgnoreCase(e.key_ptr.*, "Cookie")) {
+                    try parseCookieSlice(&cookies, e.value_ptr.*);
+                }
+            }
+        } else if (self.capture == null) {
+            var it = self.req.iterateHeaders();
+            while (it.next()) |header| {
+                if (std.ascii.eqlIgnoreCase(header.name, "Cookie")) {
+                    try parseCookieSlice(&cookies, header.value);
                 }
             }
         }
@@ -818,7 +855,10 @@ pub const Context = struct {
         const page_num: i64 = @intCast(p.page_number);
         const size: i64 = @intCast(p.page_size);
 
-        errdefer deinitPageItems(items, Item, allocator);
+        errdefer {
+            deinitPageItems(items, Item, allocator);
+            p.deinit();
+        }
         try self.renderJson(.{ .data = items, .total = total, .page = page_num, .size = size });
         deinitPageItems(items, Item, allocator);
         p.deinit();
@@ -858,8 +898,11 @@ pub const Context = struct {
         }
         try self.appendSetCookieHeaders(&headers);
 
-        var body_buf: [8192]u8 = undefined;
-        const bw = try self.req.respondStreaming(&body_buf, .{
+        if (self.sse_buf == null) {
+            self.sse_buf = try self.allocator.alloc(u8, 8192);
+        }
+        self.drainUnconsumedBody();
+        const bw = try self.req.respondStreaming(self.sse_buf.?, .{
             .content_length = null,
             .respond_options = .{
                 .status = self.res_status,
@@ -1000,13 +1043,19 @@ pub const Context = struct {
 
         for (files.items) |file| {
             if (std.mem.eql(u8, file.field_name, name)) {
-                // Return a copy
+                const fn_copy = try self.allocator.dupe(u8, file.field_name);
+                errdefer self.allocator.free(fn_copy);
+                const name_copy = try self.allocator.dupe(u8, file.filename);
+                errdefer self.allocator.free(name_copy);
+                const ct_copy = try self.allocator.dupe(u8, file.content_type);
+                errdefer self.allocator.free(ct_copy);
+                const data_copy = try self.allocator.dupe(u8, file.data);
                 return @import("../upload/multipart.zig").UploadFile{
-                    .field_name = try self.allocator.dupe(u8, file.field_name),
-                    .filename = try self.allocator.dupe(u8, file.filename),
-                    .content_type = try self.allocator.dupe(u8, file.content_type),
+                    .field_name = fn_copy,
+                    .filename = name_copy,
+                    .content_type = ct_copy,
                     .size = file.size,
-                    .data = try self.allocator.dupe(u8, file.data),
+                    .data = data_copy,
                     .allocator = self.allocator,
                 };
             }
@@ -1019,17 +1068,10 @@ pub const Context = struct {
     pub fn getFiles(self: *Context) !std.ArrayList(@import("../upload/multipart.zig").UploadFile) {
         const MultipartParser = @import("../upload/multipart.zig").MultipartParser;
 
-        // Get Content-Type header
-        var content_type: ?[]const u8 = null;
-        var it = self.req.iterateHeaders();
-        while (it.next()) |header| {
-            if (std.ascii.eqlIgnoreCase(header.name, "content-type")) {
-                content_type = header.value;
-                break;
-            }
-        }
+        // Use getHeader so calling getFiles is safe whether or not headers were cached.
+        const content_type = self.getHeader("content-type");
 
-        if (content_type == null or !std.mem.startsWith(u8, content_type.?, "multipart/form-data")) {
+        if (content_type == null or !std.ascii.startsWithIgnoreCase(content_type.?, "multipart/form-data")) {
             return std.ArrayList(@import("../upload/multipart.zig").UploadFile).empty;
         }
 
@@ -1040,6 +1082,9 @@ pub const Context = struct {
         }
         self.cacheHeaders();
         self.body_consumed = true;
+        // Re-fetch from cached header_map because reading the body invalidates
+        // `req.iterateHeaders()` backing storage.
+        const ct_cached = self.getHeader("content-type") orelse return std.ArrayList(@import("../upload/multipart.zig").UploadFile).empty;
 
         // Read request body
         var read_buf: [8192]u8 = undefined;
@@ -1048,22 +1093,42 @@ pub const Context = struct {
         defer self.allocator.free(body);
 
         // Parse multipart
-        var parser = try MultipartParser.init(self.allocator, content_type.?);
+        var parser = try MultipartParser.init(self.allocator, ct_cached);
         return try parser.parse(body);
     }
 
     // === File Download ===
 
-    /// Reject path traversal / absolute paths for download helpers.
+    /// Reject path traversal, backslashes, NUL bytes, and absolute/drive paths.
     pub fn isSafeDownloadPath(path: []const u8) bool {
         if (path.len == 0 or path[0] == '/') return false;
+        if (path.len >= 2 and path[1] == ':') return false;
+        if (std.mem.indexOfScalar(u8, path, 0) != null) return false;
+        if (std.mem.indexOfScalar(u8, path, '\\') != null) return false;
         if (std.mem.indexOf(u8, path, "..") != null) return false;
         return true;
+    }
+
+    fn hasHeaderInjection(val: []const u8) bool {
+        for (val) |c| {
+            if (c == '\r' or c == '\n' or c == 0) return true;
+        }
+        return false;
+    }
+
+    fn hasUnsafeFilenameChars(val: []const u8) bool {
+        for (val) |c| {
+            if (c == '\r' or c == '\n' or c == '"' or c == '\\' or c == 0) return true;
+        }
+        return false;
     }
 
     pub fn renderFile(self: *Context, path: []const u8, download_name: ?[]const u8) !void {
         if (self.response_started) return;
         if (!isSafeDownloadPath(path)) return error.PathTraversal;
+        if (download_name) |name| {
+            if (hasUnsafeFilenameChars(name)) return error.InvalidHeaderValue;
+        }
         const io_instance = @import("../io_instance.zig");
         const file = try std.Io.Dir.cwd().openFile(io_instance.io, path, .{});
         defer file.close(io_instance.io);
@@ -1078,7 +1143,6 @@ pub const Context = struct {
             const n = rdr.interface.readSliceShort(read_buf[0..]) catch break;
             if (n == 0) break;
             try content.appendSlice(self.allocator, read_buf[0..n]);
-            if (n < read_buf.len) break;
         }
         const file_content = try content.toOwnedSlice(self.allocator);
         defer self.allocator.free(file_content);
@@ -1088,7 +1152,10 @@ pub const Context = struct {
         const content_type = getContentType(path);
 
         var headers = std.ArrayList(std.http.Header).empty;
-        defer headers.deinit(self.allocator);
+        defer {
+            self.freeSetCookieDupes(headers);
+            headers.deinit(self.allocator);
+        }
 
         try headers.append(self.allocator, .{ .name = "Content-Type", .value = content_type });
 
@@ -1097,16 +1164,20 @@ pub const Context = struct {
         while (header_it.next()) |entry| {
             try headers.append(self.allocator, .{ .name = entry.key_ptr.*, .value = entry.value_ptr.* });
         }
+        try self.appendSetCookieHeaders(&headers);
 
+        var disposition_buf: [512]u8 = undefined;
         if (download_name) |name| {
-            var disposition_buf: [512]u8 = undefined;
             const disposition = try std.fmt.bufPrint(&disposition_buf, "attachment; filename=\"{s}\"", .{name});
             try headers.append(self.allocator, .{ .name = "Content-Disposition", .value = disposition });
         }
 
+        self.drainUnconsumedBody();
+        self.response_bytes += file_content.len;
         try self.req.respond(file_content, .{
             .status = self.res_status,
             .extra_headers = headers.items,
+            .keep_alive = self.req.head.keep_alive,
         });
         self.markResponded();
     }
@@ -1115,8 +1186,12 @@ pub const Context = struct {
     /// 使用 zfinal.CsvKit 生成的 []u8 内容直接返回
     pub fn renderCsv(self: *Context, data: []const u8, download_name: []const u8) !void {
         if (self.response_started) return;
+        if (hasUnsafeFilenameChars(download_name)) return error.InvalidHeaderValue;
         var headers = std.ArrayList(std.http.Header).empty;
-        defer headers.deinit(self.allocator);
+        defer {
+            self.freeSetCookieDupes(headers);
+            headers.deinit(self.allocator);
+        }
 
         try headers.append(self.allocator, .{ .name = "Content-Type", .value = "text/csv; charset=utf-8" });
 
@@ -1128,11 +1203,15 @@ pub const Context = struct {
         while (header_it.next()) |entry| {
             try headers.append(self.allocator, .{ .name = entry.key_ptr.*, .value = entry.value_ptr.* });
         }
+        try self.appendSetCookieHeaders(&headers);
 
         self.res_status = .ok;
+        self.drainUnconsumedBody();
+        self.response_bytes += data.len;
         try self.req.respond(data, .{
             .status = self.res_status,
             .extra_headers = headers.items,
+            .keep_alive = self.req.head.keep_alive,
         });
         self.markResponded();
     }
@@ -1140,11 +1219,14 @@ pub const Context = struct {
     /// Send a 302 redirect response to the given URL.
     pub fn redirect(self: *Context, url: []const u8) !void {
         if (self.response_started) return;
+        if (hasHeaderInjection(url)) return error.InvalidHeaderValue;
+        self.drainUnconsumedBody();
         try self.req.respond("", .{
             .status = .found,
             .extra_headers = &.{
                 .{ .name = "Location", .value = url },
             },
+            .keep_alive = self.req.head.keep_alive,
         });
         self.markResponded();
     }
@@ -1180,10 +1262,34 @@ fn getContentType(path: []const u8) []const u8 {
 test "context: isSafeDownloadPath rejects traversal" {
     try std.testing.expect(!Context.isSafeDownloadPath(""));
     try std.testing.expect(!Context.isSafeDownloadPath("/etc/passwd"));
+    try std.testing.expect(!Context.isSafeDownloadPath("C:\\secret.txt"));
+    try std.testing.expect(!Context.isSafeDownloadPath("foo\\bar.txt"));
+    try std.testing.expect(!Context.isSafeDownloadPath("ok/file\x00.txt"));
     try std.testing.expect(!Context.isSafeDownloadPath("../secret"));
     try std.testing.expect(!Context.isSafeDownloadPath("foo/../../etc"));
     try std.testing.expect(Context.isSafeDownloadPath("static/app.js"));
     try std.testing.expect(Context.isSafeDownloadPath("ok/file.txt"));
+}
+
+test "context: getCookie reads cached header_map and redirect rejects CRLF" {
+    const a = std.testing.allocator;
+    var ctx: Context = .{
+        .req = undefined,
+        .allocator = a,
+        .attributes = .init(a),
+        .response_cookies = .empty,
+        .response_headers = .init(a),
+        .compress_enabled = false,
+    };
+    defer ctx.deinit();
+
+    ctx.header_map = std.StringHashMap([]const u8).init(a);
+    try ctx.header_map.?.put(try a.dupe(u8, "cookie"), try a.dupe(u8, "sid=xyz; theme=dark"));
+
+    try std.testing.expectEqualStrings("xyz", (try ctx.getCookie("sid")).?);
+    try std.testing.expectEqualStrings("dark", (try ctx.getCookie("theme")).?);
+    try std.testing.expectError(error.InvalidHeaderValue, ctx.redirect("/home\r\nSet-Cookie: evil=1"));
+    try std.testing.expectError(error.InvalidHeaderValue, ctx.renderCsv("a,b\n", "bad\"\r\nname.csv"));
 }
 
 test "context: getHeader is case-insensitive over cached header_map" {

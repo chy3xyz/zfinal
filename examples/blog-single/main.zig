@@ -314,14 +314,31 @@ pub fn main(init: std.process.Init) !void {
     defer app.deinit();
 
     app.setPort(8080);
-    // Bench / KA soak: `ZF_FORCE_CONNECTION_CLOSE=0` enables application keep-alive
-    // (Zig ≥0.17.1; do not flip framework default without soak — doc/reverse_proxy.md).
+    // Bench / KA soak: `ZF_FORCE_CONNECTION_CLOSE=0` enables application keep-alive;
+    // `ZF_IO_MODE=reactor` enables the sharded kqueue/epoll event loop (optional
+    // `ZF_REACTOR_SHARDS`, `ZF_REACTOR_WORKERS` for blocking SQLite offload).
+    var srv_cfg: zfinal.ServerConfig = .{};
+    if (std.c.getenv("ZF_PORT")) |p| {
+        if (std.fmt.parseInt(u16, std.mem.span(p), 10)) |port| app.setPort(port) else |_| {}
+    }
     if (std.c.getenv("ZF_FORCE_CONNECTION_CLOSE")) |p| {
         const v = std.mem.span(p);
         if (std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "false")) {
-            app.setConfig(.{ .force_connection_close = false });
+            srv_cfg.force_connection_close = false;
         }
     }
+    if (std.c.getenv("ZF_IO_MODE")) |p| {
+        if (std.mem.eql(u8, std.mem.span(p), "reactor")) {
+            srv_cfg.io_mode = .reactor;
+        }
+    }
+    if (std.c.getenv("ZF_REACTOR_SHARDS")) |p| {
+        if (std.fmt.parseInt(usize, std.mem.span(p), 10)) |n| srv_cfg.reactor_shards = n else |_| {}
+    }
+    if (std.c.getenv("ZF_REACTOR_WORKERS")) |p| {
+        if (std.fmt.parseInt(usize, std.mem.span(p), 10)) |n| srv_cfg.reactor_worker_threads = n else |_| {}
+    }
+    app.setConfig(srv_cfg);
 
     // 添加全局拦截器
     try app.addGlobalInterceptor(LoggingInterceptor);

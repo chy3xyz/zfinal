@@ -21,32 +21,43 @@ pub fn acceptKey(client_key: []const u8, out: *[28]u8) []const u8 {
 pub fn upgradeResponse(allocator: std.mem.Allocator, client_key: []const u8) ![]u8 {
     var accept_buf: [28]u8 = undefined;
     const accept = acceptKey(client_key, &accept_buf);
-    return try std.fmt.allocPrint(allocator,
-        \\HTTP/1.1 101 Switching Protocols
-        \\Upgrade: websocket
-        \\Connection: Upgrade
-        \\Sec-WebSocket-Accept: {s}
-        \\
-        \\
-    , .{accept});
+    return try std.fmt.allocPrint(
+        allocator,
+        "HTTP/1.1 101 Switching Protocols\r\n" ++
+            "Upgrade: websocket\r\n" ++
+            "Connection: Upgrade\r\n" ++
+            "Sec-WebSocket-Accept: {s}\r\n" ++
+            "\r\n",
+        .{accept},
+    );
 }
 
-/// Extract `Sec-WebSocket-Key` from a raw HTTP request head (bytes).
+/// Extract `Sec-WebSocket-Key` from a raw HTTP request head (bytes), case-insensitively.
 pub fn extractClientKey(request_head: []const u8) ?[]const u8 {
-    const prefix = "Sec-WebSocket-Key:";
-    const start = std.mem.indexOf(u8, request_head, prefix) orelse return null;
-    var i = start + prefix.len;
-    while (i < request_head.len and (request_head[i] == ' ' or request_head[i] == '\t')) : (i += 1) {}
-    var end = i;
-    while (end < request_head.len and request_head[end] != '\r' and request_head[end] != '\n') : (end += 1) {}
-    if (end == i) return null;
-    return request_head[i..end];
+    var lines = std.mem.splitScalar(u8, request_head, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        if (!std.ascii.eqlIgnoreCase(name, "Sec-WebSocket-Key")) continue;
+        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (value.len == 0) return null;
+        return value;
+    }
+    return null;
 }
 
 pub fn isUpgradeRequest(request_head: []const u8) bool {
-    return std.mem.indexOf(u8, request_head, "Upgrade: websocket") != null or
-        std.mem.indexOf(u8, request_head, "Upgrade: Websocket") != null or
-        std.mem.indexOf(u8, request_head, "upgrade: websocket") != null;
+    var lines = std.mem.splitScalar(u8, request_head, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        if (!std.ascii.eqlIgnoreCase(name, "Upgrade")) continue;
+        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (std.ascii.eqlIgnoreCase(value, "websocket")) return true;
+    }
+    return false;
 }
 
 test "websocket acceptKey matches RFC 6455 example" {
@@ -68,13 +79,16 @@ test "websocket acceptKey tolerates an oversized client key" {
 
 test "websocket extractClientKey" {
     const req =
-        \\GET /ws HTTP/1.1
-        \\Host: localhost
-        \\Upgrade: websocket
-        \\Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
-        \\
-        \\
-    ;
+        "GET /ws HTTP/1.1\r\n" ++
+        "Host: localhost\r\n" ++
+        "upgrade: WebSocket\r\n" ++
+        "sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n" ++
+        "\r\n";
     try std.testing.expect(isUpgradeRequest(req));
     try std.testing.expectEqualStrings("dGhlIHNhbXBsZSBub25jZQ==", extractClientKey(req).?);
+
+    const resp = try upgradeResponse(std.testing.allocator, "dGhlIHNhbXBsZSBub25jZQ==");
+    defer std.testing.allocator.free(resp);
+    try std.testing.expect(std.mem.endsWith(u8, resp, "\r\n\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, resp, "HTTP/1.1 101 Switching Protocols\r\n") != null);
 }

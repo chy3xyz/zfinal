@@ -62,7 +62,6 @@ pub fn drainPreparedBody(req: *http.Server.Request, max_bytes: usize) DrainResul
         };
         if (n == 0) return .ok;
         total += n;
-        if (n < want) return .ok; // short read ⇒ EOF
     }
 
     // Hit the ceiling — one more byte means "too large to keep the connection".

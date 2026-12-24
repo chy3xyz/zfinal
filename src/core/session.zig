@@ -143,6 +143,7 @@ pub const SessionStore = struct {
             const key_copy = try self.allocator.dupe(u8, entry.key_ptr.*);
             errdefer self.allocator.free(key_copy);
             const value_copy = try self.allocator.dupe(u8, entry.value_ptr.*);
+            errdefer self.allocator.free(value_copy);
             try data_copy.put(key_copy, value_copy);
         }
 
@@ -160,18 +161,17 @@ pub const SessionStore = struct {
         defer self.mutex.unlock(io_instance.io);
 
         if (self.sessions.getPtr(session_id)) |session| {
-            const key_copy = try self.allocator.dupe(u8, key);
-            errdefer self.allocator.free(key_copy);
             const value_copy = try self.allocator.dupe(u8, value);
             errdefer self.allocator.free(value_copy);
 
-            // Free old value if exists
-            if (session.data.fetchRemove(key)) |old| {
-                self.allocator.free(old.key);
-                self.allocator.free(old.value);
+            if (session.data.getPtr(key)) |existing_val| {
+                self.allocator.free(existing_val.*);
+                existing_val.* = value_copy;
+            } else {
+                const key_copy = try self.allocator.dupe(u8, key);
+                errdefer self.allocator.free(key_copy);
+                try session.data.put(key_copy, value_copy);
             }
-
-            try session.data.put(key_copy, value_copy);
             session.last_accessed = std.Io.Timestamp.now(io_instance.io, .real).toSeconds();
         }
     }

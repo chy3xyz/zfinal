@@ -21,6 +21,7 @@ test {
     _ = @import("core/stock_interceptors.zig");
     _ = @import("core/oneshot.zig");
     _ = @import("core/sockread.zig");
+    _ = @import("core/reactor.zig");
     _ = @import("core/server_test.zig");
     _ = @import("bus/bus.zig");
     _ = @import("websocket/handshake.zig");
@@ -47,6 +48,8 @@ pub const stock = @import("core/stock_interceptors.zig");
 pub const Server = @import("core/server.zig").Server;
 pub const StaticAdmin = @import("core/static_admin.zig");
 pub const ServerConfig = @import("core/server.zig").ServerConfig;
+pub const IoMode = @import("core/server.zig").IoMode;
+pub const Reactor = @import("core/reactor.zig").Reactor;
 pub const ThreadPool = @import("core/thread_pool.zig").ThreadPool;
 pub const Worker = @import("core/worker.zig");
 pub const Logger = @import("core/logger.zig").Logger;

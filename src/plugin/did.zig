@@ -28,6 +28,7 @@ pub const DidPlugin = struct {
 
     pub fn init(allocator: std.mem.Allocator) !DidPlugin {
         var seed: [std.crypto.sign.Ed25519.KeyPair.seed_length]u8 = undefined;
+        defer std.crypto.secureZero(u8, &seed);
         io_instance.io.random(&seed);
         const key_pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
         const pub_key_bytes = key_pair.public_key.bytes;
@@ -72,12 +73,16 @@ pub const DidPlugin = struct {
 
     /// Verify hex signature against a hex public key.
     pub fn verify(_: *DidPlugin, data: []const u8, signature_hex: []const u8, public_key_hex: []const u8) !bool {
+        if (signature_hex.len != 128 or public_key_hex.len != 64) return false;
+
         var sig_bytes: [64]u8 = undefined;
-        _ = try std.fmt.hexToBytes(&sig_bytes, signature_hex);
+        const decoded_sig = try std.fmt.hexToBytes(&sig_bytes, signature_hex);
+        if (decoded_sig.len != sig_bytes.len) return false;
         const signature = std.crypto.sign.Ed25519.Signature.fromBytes(sig_bytes);
 
         var pub_bytes: [32]u8 = undefined;
-        _ = try std.fmt.hexToBytes(&pub_bytes, public_key_hex);
+        const decoded_pub = try std.fmt.hexToBytes(&pub_bytes, public_key_hex);
+        if (decoded_pub.len != pub_bytes.len) return false;
         const public_key = try std.crypto.sign.Ed25519.PublicKey.fromBytes(pub_bytes);
 
         signature.verify(data, public_key) catch return false;
@@ -124,6 +129,10 @@ test "did: sign and verify roundtrip" {
 
     try std.testing.expect(try plugin.verify("hello", sig, pub_hex));
     try std.testing.expect(!try plugin.verify("other", sig, pub_hex));
+    // Short hex inputs must be rejected (never compared against uninitialized stack bytes).
+    try std.testing.expect(!try plugin.verify("hello", "", pub_hex));
+    try std.testing.expect(!try plugin.verify("hello", "00", pub_hex));
+    try std.testing.expect(!try plugin.verify("hello", sig, "00"));
 }
 
 test "did: resolve local document" {

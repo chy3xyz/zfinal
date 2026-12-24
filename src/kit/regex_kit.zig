@@ -2,37 +2,31 @@ const std = @import("std");
 
 /// 正则表达式工具类（简化版）
 pub const RegexKit = struct {
-    /// 检查是否匹配模式（简单通配符）
+    /// 检查是否匹配模式（简单通配符，迭代实现避免 ReDoS 与递归栈溢出）
     pub fn match(pattern: []const u8, text: []const u8) bool {
-        return matchImpl(pattern, text, 0, 0);
-    }
+        var p: usize = 0;
+        var t: usize = 0;
+        var star_p: ?usize = null;
+        var star_t: usize = 0;
 
-    fn matchImpl(pattern: []const u8, text: []const u8, p_idx: usize, t_idx: usize) bool {
-        // 模式结束
-        if (p_idx >= pattern.len) {
-            return t_idx >= text.len;
+        while (t < text.len) {
+            if (p < pattern.len and (pattern[p] == '?' or pattern[p] == text[t])) {
+                p += 1;
+                t += 1;
+            } else if (p < pattern.len and pattern[p] == '*') {
+                star_p = p;
+                star_t = t;
+                p += 1;
+            } else if (star_p) |sp| {
+                p = sp + 1;
+                star_t += 1;
+                t = star_t;
+            } else {
+                return false;
+            }
         }
-
-        // 通配符 *
-        if (pattern[p_idx] == '*') {
-            // 匹配 0 个或多个字符
-            if (matchImpl(pattern, text, p_idx + 1, t_idx)) return true;
-            if (t_idx < text.len and matchImpl(pattern, text, p_idx, t_idx + 1)) return true;
-            return false;
-        }
-
-        // 通配符 ?
-        if (pattern[p_idx] == '?') {
-            if (t_idx >= text.len) return false;
-            return matchImpl(pattern, text, p_idx + 1, t_idx + 1);
-        }
-
-        // 普通字符
-        if (t_idx >= text.len or pattern[p_idx] != text[t_idx]) {
-            return false;
-        }
-
-        return matchImpl(pattern, text, p_idx + 1, t_idx + 1);
+        while (p < pattern.len and pattern[p] == '*') : (p += 1) {}
+        return p == pattern.len;
     }
 
     /// 提取所有数字
@@ -80,6 +74,8 @@ test "RegexKit match" {
     try std.testing.expect(RegexKit.match("h?llo", "hello"));
     try std.testing.expect(RegexKit.match("h*o", "hello"));
     try std.testing.expect(!RegexKit.match("hello", "world"));
+    // ReDoS-prone multi-wildcard mismatch must finish in linear/polynomial time.
+    try std.testing.expect(!RegexKit.match("*a*a*a*a*a*a*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
 }
 
 test "RegexKit isEmail" {

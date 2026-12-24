@@ -168,6 +168,7 @@ pub const Metrics = struct {
     pub fn recordError(self: *Metrics, message: []const u8, path: []const u8) void {
         self.error_mutex.lockUncancelable(getIo());
         defer self.error_mutex.unlock(getIo());
+        if (self.max_error_entries == 0) return;
 
         // Best-effort: if allocation fails, skip recording.
         const msg_copy = self.allocator.dupe(u8, message) catch return;
@@ -298,4 +299,12 @@ test "metrics routeTemplate replaces numeric segments" {
     var buf: [64]u8 = undefined;
     const t = Metrics.routeTemplate("/api/users/42/posts/7", &buf);
     try std.testing.expectEqualStrings("/api/users/:id/posts/:id", t);
+}
+
+test "metrics recordError with max_error_entries == 0 does not panic" {
+    var m = Metrics.init(std.testing.allocator);
+    defer m.deinit();
+    m.max_error_entries = 0;
+    m.recordError("boom", "/err");
+    try std.testing.expectEqual(@as(usize, 0), m.recent_errors.items.len);
 }

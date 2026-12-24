@@ -81,6 +81,7 @@ pub const CaptchaManager = struct {
         }
 
         const session_copy = try self.allocator.dupe(u8, session_id);
+        errdefer self.allocator.free(session_copy);
         try self.captchas.put(session_copy, captcha);
 
         return captcha;
@@ -103,13 +104,8 @@ pub const CaptchaManager = struct {
                 return false;
             }
 
-            // Case-insensitive comparison
-            if (user_input.len != val.answer.len) return false;
-            const lower_input = try std.ascii.allocLowerString(self.allocator, user_input);
-            defer self.allocator.free(lower_input);
-            const lower_answer = try std.ascii.allocLowerString(self.allocator, val.answer);
-            defer self.allocator.free(lower_answer);
-            return std.mem.eql(u8, lower_input, lower_answer);
+            // Case-insensitive comparison without extra heap allocations.
+            return std.ascii.eqlIgnoreCase(user_input, val.answer);
         }
 
         return false;

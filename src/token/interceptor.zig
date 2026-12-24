@@ -47,6 +47,7 @@ pub fn createTokenInterceptor(cfg: *const TokenInterceptorConfig) Interceptor {
 pub const TokenContextMixin = struct {
     pub fn setToken(ctx: *Context, token_manager: *TokenManager) !void {
         const token = try token_manager.generate();
+        defer token_manager.allocator.free(token);
         try ctx.setAttr("_token", token);
     }
 

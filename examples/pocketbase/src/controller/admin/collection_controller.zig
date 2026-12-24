@@ -142,7 +142,7 @@ pub fn create(ctx: *zfinal.Context) !void {
         try doRedirect(ctx, "/admin/collections");
         return;
     };
-    if (!util.isValidIdentifier(name)) {
+    if (!util.isValidCollectionName(name)) {
         try doRedirect(ctx, "/admin/collections");
         return;
     }
@@ -177,7 +177,7 @@ pub fn delete(ctx: *zfinal.Context) !void {
         try doRedirect(ctx, "/admin/collections");
         return;
     };
-    if (!util.isValidIdentifier(name)) {
+    if (!util.isValidCollectionName(name)) {
         try doRedirect(ctx, "/admin/collections");
         return;
     }

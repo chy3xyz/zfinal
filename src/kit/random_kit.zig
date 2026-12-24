@@ -76,7 +76,7 @@ pub const RandomKit = struct {
 
     /// Generate random integer in [min_val, max_val]
     pub fn randomInt(comptime T: type, min_val: T, max_val: T) T {
-        return rand().intRangeLessThan(T, min_val, max_val + 1);
+        return rand().intRangeAtMost(T, min_val, max_val);
     }
 
     /// Generate random float in [0.0, 1.0)
@@ -107,7 +107,7 @@ pub const RandomKit = struct {
         const random = rand();
         while (i > 1) {
             i -= 1;
-            const j = random.intRangeAtLeast(usize, 0, i);
+            const j = random.intRangeAtMost(usize, 0, i);
             std.mem.swap(T, &items[i], &items[j]);
         }
     }
@@ -132,6 +132,13 @@ pub const RandomKit = struct {
 test "RandomKit randomInt" {
     const val = RandomKit.randomInt(i32, 1, 100);
     try std.testing.expect(val >= 1 and val <= 100);
+    // Must not overflow when max_val == maxInt(T).
+    const full = RandomKit.randomInt(u8, 0, std.math.maxInt(u8));
+    try std.testing.expect(full <= 255);
+
+    var arr = [_]i32{ 1, 2, 3, 4 };
+    RandomKit.shuffle(i32, &arr);
+    try std.testing.expectEqual(@as(usize, 4), arr.len);
 }
 
 test "RandomKit deterministic with setTestSource" {

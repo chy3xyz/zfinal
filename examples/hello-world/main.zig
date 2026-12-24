@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const zfinal = @import("zfinal");
 
 fn helloHandler(ctx: *zfinal.Context) !void {
@@ -79,10 +80,33 @@ fn attrHandler(ctx: *zfinal.Context) !void {
 }
 
 pub fn main(init: std.process.Init) !void {
-    @import("zfinal").io_instance.init(init);
-    const allocator = init.gpa;
+    zfinal.io_instance.init(init);
+    const allocator = if (builtin.mode == .debug) init.gpa else std.heap.smp_allocator;
     var app = zfinal.ZFinal.init(allocator);
     defer app.deinit();
+
+    var srv_cfg: zfinal.ServerConfig = .{};
+    if (std.c.getenv("ZF_PORT")) |p| {
+        if (std.fmt.parseInt(u16, std.mem.span(p), 10)) |port| app.setPort(port) else |_| {}
+    }
+    if (std.c.getenv("ZF_FORCE_CONNECTION_CLOSE")) |p| {
+        const v = std.mem.span(p);
+        if (std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "false")) {
+            srv_cfg.force_connection_close = false;
+        }
+    }
+    if (std.c.getenv("ZF_IO_MODE")) |p| {
+        if (std.mem.eql(u8, std.mem.span(p), "reactor")) {
+            srv_cfg.io_mode = .reactor;
+        }
+    }
+    if (std.c.getenv("ZF_REACTOR_SHARDS")) |p| {
+        if (std.fmt.parseInt(usize, std.mem.span(p), 10)) |n| srv_cfg.reactor_shards = n else |_| {}
+    }
+    if (std.c.getenv("ZF_REACTOR_WORKERS")) |p| {
+        if (std.fmt.parseInt(usize, std.mem.span(p), 10)) |n| srv_cfg.reactor_worker_threads = n else |_| {}
+    }
+    app.setConfig(srv_cfg);
 
     try app.addRoute("/hello", helloHandler);
     try app.addRoute("/json", jsonHandler);

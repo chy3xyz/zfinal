@@ -38,6 +38,7 @@
 
 | 时段 | 版本 | 写应用时默认采用 |
 |------|------|------------------|
+| 2026-12-24 | **0.28.17** | 全仓 12 轮安全 / 内存 / 并发审计修复：外部整数先钳制再 `@intCast`；shell 改 argv；动态 SQL 标识符白名单；HTML/JSON 统一转义；常量时间比较；迭代式正则；`defer` 顺序防死锁。逐条见 [§6 健壮性经验](#6-健壮性经验02817-全仓审计沉淀) |
 | 2026-12-03 | **0.28.16** | Release/CI：macOS runner 饥饿时仍发布 linux + 源码包；`test-macos` soft-fail |
 | 2026-12-02 | **0.28.15** | `build.zig` 测试 runner：`addRunFile` → **`addRunArtifact`**（0.17.1 spike 绿）；`.life` fingerprints 回填；idle BASELINE 仍延期 |
 | 2026-12-02 | **0.28.14** | 文档对齐：#25017 已在 0.17.1 修好（默认仍 force-close，等 KA soak）；基线 skip **18**；`doc/zent.md` 暴露 zent **Modify/Scan/GroupBy+Aggregate**；zent-shop 报告端点；扩充 `benchmark/run_ka_soak.sh` |
@@ -128,6 +129,74 @@ zig build gate-quick     # 或完整：zig build gate / zf gate
 
 ---
 
-## 6. 一句话
+## 6. 健壮性经验（0.28.17 全仓审计沉淀）
+
+0.28.17 前后做了 12 轮全仓 bug / 安全 / 内存 / 并发审计，修复集中在下面这些反复出现的模式。写应用代码时可以直接当检查表用；每条都附带框架内已修复的参考位置，可以对照看正确写法。
+
+### 6.1 高频风险对照表
+
+| 风险类别 | 错误写法（已踩过的坑） | 推荐写法 | 参考实现 |
+|----------|------------------------|----------|----------|
+| **外部整数直接 `@intCast`** | `const page: usize = @intCast(raw_page);`，客户端传 `?page=-1` 即在 Debug/ReleaseSafe 下 panic（DoS） | 先钳制再转换：`@intCast(@max(raw, 1))`，上限用 `@min(..., 1000)` | `tools/zf/codegen.zig`、`examples/zfsaas/backend/src/modules/todo/handler.zig` |
+| **shell 拼命令** | `sh -c "curl ... " ++ user_input` | 用 argv 数组直接 spawn（`std.process.run`），不经 shell 解析；不要为 TLS 调试加 `-k` 留在代码里 | `src/aichat/client.zig`、`src/aichat/service.zig` |
+| **固定临时文件名** | `/tmp/app_req.json` 被多进程同时写，互相覆盖 / 符号链接攻击 | 请求体放内存；必须落盘时用随机名 + 独占创建 | `src/aichat/client.zig` |
+| **用户输入拼动态 SQL** | 表名 / 列名 / PRAGMA 直接字符串拼接 | 标识符走白名单（`isValidIdentifier`）；不能参数化的部分必须转义并加引号 | `examples/pocketbase/src/util.zig`（`isValidIdentifier`）、`tools/zf/cmd_crud.zig` |
+| **系统表可被业务访问** | 按前缀放行，`_admins`、`_api_tokens`、`sqlite_*` 被当作普通集合暴露 | 集合名白名单：拒绝 `_` 前缀与 `sqlite_` 前缀 | `examples/pocketbase/src/util.zig`（`isValidCollectionName`） |
+| **路径遍历** | 直接拼接用户给的 `path` 后写文件 | `isSafeRelativePath`：拒绝空、绝对路径、`..`、`\`、`\0`、空段；并加遍历测试 | `tools/zf/market_util.zig` |
+| **HTML / JSON 手拼** | `"<td>" ++ value ++ "</td>"`、`{"msg":"{s}"}` | 统一用 `appendHtmlEscaped` / `appendJsonEscaped`；错误信息也要转义 | `examples/pocketbase/src/util.zig`、`examples/pocketbase/src/controller/api/record_api.zig` |
+| **秘密比较非常数时间** | `std.mem.eql` 比较 HMAC / 签名 | `std.crypto.timing_safe.eql`；多个 `v1=` 签名要逐个比较 | `examples/zfsaas/backend/src/modules/billing/service.zig`、`src/auth/jwt.zig` |
+| **用户可控正则递归回溯** | 递归通配符匹配，长输入栈溢出 / 指数耗时 | 迭代实现 O(N·M)，并写 ReDoS 回归测试 | `src/kit/regex_kit.zig` |
+| **空模式死循环 / 除零** | `replace(str, "", x)`、`count == 0`、`max_parallel == 0` 进入无限循环 | 入口处显式判空 / 用 `@max(x, 1)` 钳制，并有边界测试 | `src/kit/str_kit.zig`、`src/ai/hierarchy.zig`、`tools/zf/cmd_bench.zig` |
+| **协议变长整数溢出** | `var shift: u5`，`shift += 7` 在恶意 varint 下溢出 panic | 循环变量用更宽类型计算后再 `@intCast`；超长 varint 返回错误 | `src/plugin/robustmq.zig` |
+| **数组下标 / 切片边界** | 解析 `n` 个字节时不检查剩余长度 | 每次读取前检查 `offset + len <= buf.len`；长度字段先验上限 | `src/plugin/robustmq.zig`（`parseMemberAssignment`、`parseJoinGroupResponse`） |
+| **短读被当 EOF 提前返回** | `if (n < want) return .ok;` 导致未读完的 body 被误判完成 | 只在明确 EOF 时返回，否则继续读或报错 | `src/core/keepalive_safety.zig` |
+| **空切片反向 / 下溢** | `array.len - 1` 在 `len == 0` 时下溢 | 先判 `len < 2` 直接返回 | `src/kit/array_kit.zig` |
+| **负时间戳 / 超大 sleep** | 负值直接进入格式化；毫秒转换溢出 | 入口 clamp 到合法范围（`@max(0, ts)`、`maxInt(i64)`） | `src/kit/time_kit.zig` |
+| **环境变量 key/value 越界** | 未校验长度直接 `setenv` | 先校验长度与字符集，返回 `InvalidEnvKey` / `InvalidEnvValue` | `src/kit/sys_kit.zig` |
+
+### 6.2 内存与所有权
+
+- **`errdefer` 与 `dupe` 成对**：每个 `dupe` / `append` / 打开资源后，紧跟 `errdefer` 释放。多步构造时，链式 `errdefer` 比最后统一释放更安全。参考 `tools/zf/csql_pg.zig`、`src/generator/generator.zig`。
+- **先赋新值，再释放旧值**：`x = try dupe(new); free(old)`，而不是先 `free(old)` 再 `dupe`，否则 OOM 时对象处于已释放状态（双释放）。参考 `tools/zf/zf_db.zig`（`parsePgDsn` / `parseMyDsn`）。
+- **迭代器返回的切片不可长期持有**：需要跨迭代保存的名字要 `dupe` 到自己的分配器里。参考 `tools/zf/cmd_market.zig`（`moduleSrcIn`）。
+- **失败路径关闭句柄**：`sqlite3_open` 失败也要 `sqlite3_close`；`sqlite3_free` 释放 `err_msg`。参考 `tools/zf/zf_db.zig`。
+- **Zig 0.17 unmanaged 容器**：`std.ArrayList(T).empty` 配合每次 `append(allocator, ...)`，`toOwnedSlice(allocator)` 交出所有权。参考 `src/kit/array_kit.zig`。
+- **C API 需要 `\0` 结尾**：用 `allocSentinel` + `@memcpy`（不要 `dupeZ` 旧写法），`PQconnectdbParams` / `sqlite3_prepare_v2` 都适用。参考 `tools/zf/csql_pg.zig`（`dupeZ` helper）、`tools/zf/cmd_crud.zig`。
+- **不要 `@constCast` 掩盖只读问题**：`std.Io.Writer.fixed` 直接接受可写缓冲区，不需要强转。参考 `tools/zf/cmd_market.zig`（`fetchCatalog`）。
+
+### 6.3 并发与生命周期
+
+- **`defer` 顺序就是锁与线程的顺序**：两个独立 `defer` 会按 LIFO 反向执行，容易出现「先 join 等线程，线程却在等 shutdown 信号」的死锁。把相关动作放进**同一个** `defer { requestShutdown(); thread.join(); }` 块里，显式写出顺序。参考 `src/core/oneshot.zig`。
+- **先全部 spawn，再统一 join**：边 spawn 边 join 会把并发压测退化成串行。参考 `tools/zf/cmd_bench.zig`（`handleBench`）。
+- **注册 / 重订阅要防 UAF 与 double-free**：替换旧资源前，先在本地保存旧指针，成功替换后再释放；OOM 路径不能重复释放同一块内存。参考 `src/plugin/robustmq.zig`。
+- **`@fieldParentPtr` 的字段类型要核对**：偏移算错会静默读到错误对象。参考 `src/core/static_admin.zig`。
+- **共享状态加锁要覆盖完整读-改-写**：只锁写不锁读仍会竞争。加锁实现可对照 `src/plugin/cache.zig`、`src/plugin/redis.zig`。
+
+### 6.4 错误处理
+
+- **不吞错**：`catch {}` 只允许出现在明确可忽略的清理路径，并注释原因。业务错误必须向上返回或写日志。
+- **OOM 也要回滚**：事务 `begin` 后任何一步失败都要 `rollback`；提交失败后要回滚内存状态。参考 `doc/outbox.md` 的同事务约定。
+- **SQL 错误是噪声还是 bug**：测试里的 `SQLite step failed: UNIQUE constraint failed` 是故意的约束测试；生产路径里出现要当 bug 处理。
+
+### 6.5 应用开发自检清单
+
+合并前逐条确认（每条都能在框架源码里找到对应写法）：
+
+1. 所有来自 query / body / header 的整数，`@intCast` 前是否已钳制？
+2. 所有拼进 SQL 的标识符是否走白名单或转义？
+3. 所有拼进 HTML / JSON 的字符串是否经过转义函数？
+4. 任何 `path` / `name` 参数是否经过 `isSafeRelativePath` 类检查？
+5. 秘密比较是否使用 `std.crypto.timing_safe.eql`？
+6. 是否调用了 shell？如果有，能否改成 argv？
+7. `defer` 与线程 / 锁的释放顺序是否经过推演？
+8. 每个 `dupe` / 打开资源是否有对应的 `errdefer`？
+9. 用户可控的循环 / 递归是否有上限和空输入保护？
+10. 每个修复是否配有回归测试（边界值、恶意输入、OOM）？
+
+提交前跑：`zig build gate-quick`；涉及数据库驱动时加 `zig build test -Ddriver_pg=true -Ddriver_mysql=true`。
+
+---
+
+## 7. 一句话
 
 **按 v0.27.0+ 能力写：生成器定骨架，三层定方向，路由用 actions，错误用 HttpError，拦截器 cfg 自持有，规模按 L0→L3 只换装配（L3 用 Outbox→Bus）；合并前走 `zig build gate`；keep-alive 与 zapi 默认不翻，用文档与 ADR 锁边界。**

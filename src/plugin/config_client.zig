@@ -32,8 +32,9 @@ pub const ConfigClient = struct {
     }
 
     pub fn setFilePath(self: *ConfigClient, path: []const u8) !void {
+        const dup = try self.allocator.dupe(u8, path);
         if (self.file_path) |p| self.allocator.free(p);
-        self.file_path = try self.allocator.dupe(u8, path);
+        self.file_path = dup;
         self.file_loaded = false;
     }
 
@@ -50,7 +51,6 @@ pub const ConfigClient = struct {
             const n = rdr.interface.readSliceShort(rbuf[0..]) catch break;
             if (n == 0) break;
             try content.appendSlice(self.allocator, rbuf[0..n]);
-            if (n < rbuf.len) break;
         }
 
         // Clear previous
@@ -75,8 +75,14 @@ pub const ConfigClient = struct {
                 else => continue,
             };
             errdefer self.allocator.free(val);
-            const key = try self.allocator.dupe(u8, entry.key_ptr.*);
-            try self.file_values.put(key, val);
+            if (self.file_values.getPtr(entry.key_ptr.*)) |existing| {
+                self.allocator.free(existing.*);
+                existing.* = val;
+            } else {
+                const key = try self.allocator.dupe(u8, entry.key_ptr.*);
+                errdefer self.allocator.free(key);
+                try self.file_values.put(key, val);
+            }
         }
         self.file_loaded = true;
     }
@@ -103,14 +109,16 @@ pub const ConfigClient = struct {
 
     /// Insert a value into the in-memory file map (useful for tests).
     pub fn putFileValue(self: *ConfigClient, key: []const u8, value: []const u8) !void {
-        const k = try self.allocator.dupe(u8, key);
-        errdefer self.allocator.free(k);
         const v = try self.allocator.dupe(u8, value);
-        if (self.file_values.fetchRemove(k)) |old| {
-            self.allocator.free(old.key);
-            self.allocator.free(old.value);
+        errdefer self.allocator.free(v);
+        if (self.file_values.getPtr(key)) |existing| {
+            self.allocator.free(existing.*);
+            existing.* = v;
+        } else {
+            const k = try self.allocator.dupe(u8, key);
+            errdefer self.allocator.free(k);
+            try self.file_values.put(k, v);
         }
-        try self.file_values.put(k, v);
         self.file_loaded = true;
     }
 };

@@ -372,6 +372,7 @@ pub const Router = struct {
         };
 
         try self.routes.append(self.allocator, route);
+        errdefer _ = self.routes.pop();
 
         // O(1) fast path: index static routes (no params / wildcards)
         if (parsed.param_names.len == 0) {
@@ -572,7 +573,8 @@ pub const Router = struct {
         const handler = self.routes.items[idx].handler;
 
         if (self.routes.items[idx].param_names.len > 0) {
-            ctx.path_params = try self.routes.items[idx].extractParams(path, self.allocator);
+            if (ctx.path_params) |*old| old.deinit();
+            ctx.path_params = try self.routes.items[idx].extractParams(path, ctx.allocator);
         }
 
         // Zero-alloc interceptor path (Lighting-inspired): run global then

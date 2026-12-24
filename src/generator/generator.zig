@@ -63,14 +63,13 @@ pub const Generator = struct {
     /// 获取所有表信息
     pub fn getTables(self: *Generator) ![]TableInfo {
         var tables = std.ArrayList(TableInfo).empty;
-        errdefer tables.deinit(self.allocator);
+        errdefer {
+            for (tables.items) |*t| t.deinit();
+            tables.deinit(self.allocator);
+        }
 
         // SQLite: 查询所有表
-        const sql = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'";
-        var sql_buf: [512]u8 = undefined;
-        const sql_slice = try std.fmt.bufPrint(&sql_buf, "{s}", .{sql});
-        sql_buf[sql_slice.len] = 0;
-        const sql_z: [:0]const u8 = sql_buf[0..sql_slice.len :0];
+        const sql_z: [:0]const u8 = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'";
 
         var result = try self.db.query(sql_z);
         defer result.deinit();
@@ -78,9 +77,16 @@ pub const Generator = struct {
         while (result.next()) {
             const table_name = result.getText(0) orelse continue;
             const columns = try self.getTableColumns(table_name);
+            errdefer {
+                for (columns) |*col| col.deinit();
+                self.allocator.free(columns);
+            }
+
+            const name_owned = try self.allocator.dupe(u8, table_name);
+            errdefer self.allocator.free(name_owned);
 
             const table = TableInfo{
-                .name = try self.allocator.dupe(u8, table_name),
+                .name = name_owned,
                 .columns = columns,
                 .allocator = self.allocator,
             };
@@ -94,15 +100,25 @@ pub const Generator = struct {
     /// 获取表的列信息
     pub fn getTableColumns(self: *Generator, table_name: []const u8) ![]ColumnInfo {
         var columns = std.ArrayList(ColumnInfo).empty;
-        errdefer columns.deinit(self.allocator);
+        errdefer {
+            for (columns.items) |*col| col.deinit();
+            columns.deinit(self.allocator);
+        }
 
-        // SQLite: PRAGMA table_info
-        var sql_buf: [512]u8 = undefined;
-        const sql_slice2 = try std.fmt.bufPrint(&sql_buf, "PRAGMA table_info({s})", .{table_name});
-        sql_buf[sql_slice2.len] = 0;
-        const sql: [:0]const u8 = sql_buf[0..sql_slice2.len :0];
+        // SQLite: PRAGMA table_info (quoted & escaped, dynamically allocated)
+        var sql_buf = std.ArrayList(u8).empty;
+        defer sql_buf.deinit(self.allocator);
+        try sql_buf.appendSlice(self.allocator, "PRAGMA table_info(\"");
+        for (table_name) |ch| {
+            if (ch == '"') try sql_buf.append(self.allocator, '"');
+            try sql_buf.append(self.allocator, ch);
+        }
+        try sql_buf.appendSlice(self.allocator, "\")");
+        const sql_z = try self.allocator.allocSentinel(u8, sql_buf.items.len, 0);
+        defer self.allocator.free(sql_z);
+        @memcpy(sql_z, sql_buf.items);
 
-        var result = try self.db.query(sql);
+        var result = try self.db.query(sql_z);
         defer result.deinit();
 
         // PRAGMA table_info 返回: cid, name, type, notnull, dflt_value, pk
@@ -112,9 +128,14 @@ pub const Generator = struct {
             const not_null = (try result.getInt(3)) orelse 0;
             const is_pk = (try result.getInt(5)) orelse 0;
 
+            const name_owned = try self.allocator.dupe(u8, col_name);
+            errdefer self.allocator.free(name_owned);
+            const type_owned = try self.allocator.dupe(u8, col_type);
+            errdefer self.allocator.free(type_owned);
+
             const column = ColumnInfo{
-                .name = try self.allocator.dupe(u8, col_name),
-                .type_name = try self.allocator.dupe(u8, col_type),
+                .name = name_owned,
+                .type_name = type_owned,
                 .is_nullable = not_null == 0,
                 .is_primary_key = is_pk > 0,
                 .allocator = self.allocator,

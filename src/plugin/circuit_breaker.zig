@@ -36,7 +36,8 @@ pub const CircuitBreaker = struct {
     fn maybeTransition(self: *CircuitBreaker) void {
         if (self.state != .open) return;
         const elapsed = nowMs() - self.opened_at_ms;
-        if (elapsed >= @as(i64, @intCast(self.reset_timeout_ms))) {
+        const timeout_i64: i64 = @intCast(@min(self.reset_timeout_ms, @as(u64, std.math.maxInt(i64))));
+        if (elapsed >= timeout_i64) {
             self.state = .half_open;
             self.half_open_successes = 0;
         }
@@ -60,7 +61,7 @@ pub const CircuitBreaker = struct {
                 self.failures = 0;
             },
             .half_open => {
-                self.half_open_successes += 1;
+                self.half_open_successes +|= 1;
                 if (self.half_open_successes >= self.half_open_max) {
                     self.state = .closed;
                     self.failures = 0;
@@ -76,7 +77,7 @@ pub const CircuitBreaker = struct {
         defer self.mutex.unlock(io_instance.io);
         switch (self.state) {
             .closed => {
-                self.failures += 1;
+                self.failures +|= 1;
                 if (self.failures >= self.failure_threshold) {
                     self.state = .open;
                     self.opened_at_ms = nowMs();

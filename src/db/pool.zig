@@ -28,10 +28,22 @@ pub const ConnectionPool = struct {
     max_connections: usize,
     current_connections: usize,
     acquire_timeout_ms: u64,
+    /// Skip `ping()` on `acquire()` if the connection was returned less than
+    /// this many milliseconds ago. Eliminates a per-checkout network RTT on
+    /// hot MySQL/Postgres pools while still verifying stale idle connections.
+    /// Set to `0` to ping on every `acquire()`.
+    idle_ping_threshold_ms: u64 = 30_000,
+    /// Number of threads currently blocked waiting in `takeCandidate`.
+    waiters: usize = 0,
     /// Background keep-alive interval. 0 means disabled (caller must call keepAlive()).
     reaper_interval_ms: u64 = 0,
     reaper_thread: ?std.Thread = null,
     reaper_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    fn nowNs() u64 {
+        const ts = std.Io.Clock.awake.now(io_instance.io);
+        return if (ts.nanoseconds > 0) @intCast(ts.nanoseconds) else 0;
+    }
 
     pub fn init(allocator: std.mem.Allocator, config: DBConfig, max_connections: usize) !*ConnectionPool {
         var pool = try allocator.create(ConnectionPool);
@@ -69,8 +81,10 @@ pub const ConnectionPool = struct {
 
         // Pre-create all connections on the calling thread (typically main).
         // Capacity is reserved, so these appends cannot fail and cannot leak.
+        const init_ns = nowNs();
         for (0..max_connections) |_| {
             const conn = try DB.init(allocator, config);
+            conn.last_used_ns = init_ns;
             conn.checkIn(); // pooled conns start as "not checked out"
             pool.connections.appendAssumeCapacity(conn);
             pool.available.appendAssumeCapacity(conn);
@@ -110,39 +124,76 @@ pub const ConnectionPool = struct {
     }
 
     fn reaperLoop(self: *ConnectionPool) void {
+        const interval_ms = self.reaper_interval_ms;
+        if (interval_ms == 0) return;
+
+        var elapsed_ms: u64 = 0;
         while (!self.reaper_stop.load(.monotonic)) {
-            self.keepAlive();
-            const step_ms = @min(self.reaper_interval_ms, 1000);
-            if (step_ms == 0) break;
-            io_instance.io.sleep(std.Io.Duration.fromMilliseconds(@intCast(step_ms)), .awake) catch {};
+            const remaining = interval_ms -| elapsed_ms;
+            const step_ms = @min(remaining, 1000);
+            if (step_ms > 0) {
+                io_instance.io.sleep(std.Io.Duration.fromMilliseconds(@intCast(step_ms)), .awake) catch {};
+                elapsed_ms += step_ms;
+            }
+            if (self.reaper_stop.load(.monotonic)) break;
+            if (elapsed_ms >= interval_ms) {
+                elapsed_ms = 0;
+                self.keepAlive();
+            }
         }
     }
 
-    /// Pop one available connection or create one, without pinging under lock.
-    /// `timeout` bounds the total wait (converted to an absolute deadline on
-    /// the first entry so repeated wakeups cannot extend the window).
-    fn takeCandidate(self: *ConnectionPool, timeout: std.Io.Timeout) !*DB {
+    const Candidate = struct {
+        conn: *DB,
+        fresh: bool,
+    };
+
+    /// Pop one available connection or create one outside the pool lock.
+    /// `deadline` bounds the total wait across wakeups and retries.
+    fn takeCandidate(self: *ConnectionPool, deadline: std.Io.Timeout) !Candidate {
         const io = io_instance.io;
-        const deadline = timeout.toDeadline(io);
 
         self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
+        var locked = true;
+        defer if (locked) self.mutex.unlock(io);
 
         while (true) {
             if (self.available.items.len > 0) {
-                return self.available.pop().?;
+                return .{ .conn = self.available.pop().?, .fresh = false };
             }
 
             if (self.current_connections < self.max_connections) {
-                // Should rarely reach here: all connections pre-created in init().
-                // Fallback when dead conns were removed.
-                const conn = try DB.init(self.allocator, self.config);
-                try self.connections.append(self.allocator, conn);
+                // Reserve slot before releasing the mutex so TCP/TLS connect
+                // never stalls concurrent acquires/releases.
                 self.current_connections += 1;
-                return conn;
+                self.mutex.unlock(io);
+                locked = false;
+
+                const conn = DB.init(self.allocator, self.config) catch |err| {
+                    self.mutex.lockUncancelable(io);
+                    locked = true;
+                    if (self.current_connections > 0) self.current_connections -= 1;
+                    self.cond.broadcast(io);
+                    return err;
+                };
+                conn.last_used_ns = nowNs();
+
+                self.mutex.lockUncancelable(io);
+                locked = true;
+                self.connections.append(self.allocator, conn) catch |err| {
+                    conn.deinit();
+                    self.allocator.destroy(conn);
+                    if (self.current_connections > 0) self.current_connections -= 1;
+                    self.cond.broadcast(io);
+                    return err;
+                };
+                return .{ .conn = conn, .fresh = true };
             }
 
-            self.cond.waitTimeout(io, &self.mutex, deadline) catch |err| switch (err) {
+            self.waiters += 1;
+            const wait_res = self.cond.waitTimeout(io, &self.mutex, deadline);
+            self.waiters -= 1;
+            wait_res catch |err| switch (err) {
                 error.Timeout => return error.PoolTimeout,
                 // A cancellation request must not tear down the waiting
                 // acquire: re-enter the wait (uncancelable-critical section).
@@ -163,27 +214,52 @@ pub const ConnectionPool = struct {
         if (self.current_connections > 0) self.current_connections -= 1;
     }
 
+    /// Destroy a checked-out connection instead of returning it to `available`
+    /// (e.g., when a transaction rollback failed and left the session dirty).
+    pub fn discard(self: *ConnectionPool, conn: *DB) void {
+        const io = io_instance.io;
+        self.mutex.lockUncancelable(io);
+        self.destroyLocked(conn);
+        self.cond.broadcast(io);
+        self.mutex.unlock(io);
+    }
+
     pub fn acquire(self: *ConnectionPool) !*DB {
+        const io = io_instance.io;
         const timeout: std.Io.Timeout = .{ .duration = .{
             .raw = std.Io.Duration.fromMilliseconds(@intCast(self.acquire_timeout_ms)),
             .clock = .awake,
         } };
+        const deadline = timeout.toDeadline(io);
 
         while (true) {
-            const candidate = try self.takeCandidate(timeout);
+            const candidate = try self.takeCandidate(deadline);
+
+            // Freshly opened connections do not need an immediate ping.
+            // Hot connections returned within `idle_ping_threshold_ms` skip
+            // `ping()` to avoid an extra network RTT on every checkout.
+            const needs_ping = if (candidate.fresh)
+                false
+            else if (self.idle_ping_threshold_ms == 0)
+                true
+            else blk: {
+                const age_ns = nowNs() -| candidate.conn.last_used_ns;
+                const threshold_ns = self.idle_ping_threshold_ms *| std.time.ns_per_ms;
+                break :blk age_ns >= threshold_ns;
+            };
 
             // Ping OUTSIDE the pool mutex — a blocking driver ping must not
             // serialize every other worker thread.
-            if (candidate.ping()) {
+            if (!needs_ping or candidate.conn.ping()) {
+                if (needs_ping) candidate.conn.last_used_ns = nowNs();
                 // Mark checked-out before handing to the caller so a racing
                 // release/double-path can detect ownership.
-                candidate.checkOut();
-                return candidate;
+                candidate.conn.checkOut();
+                return candidate.conn;
             }
 
-            const io = io_instance.io;
             self.mutex.lockUncancelable(io);
-            self.destroyLocked(candidate);
+            self.destroyLocked(candidate.conn);
             self.cond.broadcast(io);
             self.mutex.unlock(io);
         }
@@ -192,17 +268,7 @@ pub const ConnectionPool = struct {
     pub fn release(self: *ConnectionPool, conn: *DB) !void {
         const io = io_instance.io;
         self.mutex.lockUncancelable(io);
-        defer {
-            // Wake all waiters. `signal` is enough for one returned conn in the
-            // textbook sense, but under bursty acquire/release a single signal
-            // + timedwait/spurious-wake interplay is harder to reason about.
-            // Broadcast is cheap here (waiters re-check `available` under the
-            // same mutex) and matches destroy/keepAlive. Note: condvar wake
-            // policy does **not** by itself cause process Abort — that usually
-            // means heap/magic panic or double-use of a driver connection.
-            self.cond.broadcast(io);
-            self.mutex.unlock(io);
-        }
+        defer self.mutex.unlock(io);
 
         // Double-release would append the same *DB twice → two acquire()s get
         // one MySQL/PG handle → libmysql abort / magic corruption under load.
@@ -210,64 +276,84 @@ pub const ConnectionPool = struct {
             logger.getLogger().errFmt("ConnectionPool.release: connection not checked out (double release?)", .{});
             return error.AlreadyReleased;
         }
-        for (self.available.items) |item| {
-            if (item == conn) {
-                logger.getLogger().errFmt("ConnectionPool.release: connection already in available list", .{});
-                return error.AlreadyReleased;
-            }
+
+        // If the connection was explicitly closed/invalidated, discard it
+        // instead of returning a dead handle to the pool.
+        if (!conn.valid) {
+            self.destroyLocked(conn);
+            if (self.waiters > 0) self.cond.broadcast(io);
+            return;
         }
 
         try self.available.append(self.allocator, conn);
+        conn.last_used_ns = nowNs();
         conn.checkIn();
+        // Wake one waiter when threads are waiting (avoids thundering herd).
+        if (self.waiters > 0) self.cond.signal(io);
     }
 
     pub fn keepAlive(self: *ConnectionPool) void {
         const io = io_instance.io;
-        // Snapshot pointers under lock; ping outside; remove dead under lock.
-        // Do NOT clear `available` for the duration of ping — that would block
-        // every acquire until the reaper finishes.
-        var snapshot = std.ArrayList(*DB).empty;
-        defer snapshot.deinit(self.allocator);
-        {
-            self.mutex.lockUncancelable(io);
-            defer self.mutex.unlock(io);
-            snapshot.appendSlice(self.allocator, self.available.items) catch return;
-        }
+        // Inspect at most the current number of idle connections, popping ONE
+        // connection at a time so:
+        //   1. No other thread can concurrently acquire/use or destroy the
+        //      connection while `ping()` runs (eliminates data race & UAF).
+        //   2. Other idle connections stay immediately available to concurrent
+        //      `acquire()` calls while one connection is being pinged.
+        self.mutex.lockUncancelable(io);
+        const to_check = self.available.items.len;
+        self.mutex.unlock(io);
 
-        var had_dead = false;
-        for (snapshot.items) |conn| {
-            if (conn.ping()) continue;
-            had_dead = true;
+        var i: usize = 0;
+        while (i < to_check) : (i += 1) {
+            if (self.reaper_stop.load(.monotonic)) break;
+
             self.mutex.lockUncancelable(io);
-            // Only destroy if still sitting in available (not checked out).
-            var still_available = false;
-            for (self.available.items, 0..) |item, i| {
-                if (item == conn) {
-                    _ = self.available.swapRemove(i);
-                    still_available = true;
-                    break;
-                }
+            if (self.available.items.len == 0) {
+                self.mutex.unlock(io);
+                break;
             }
-            if (still_available) self.destroyLocked(conn);
+            // FIFO pop so each currently-idle connection gets checked once.
+            const conn = self.available.orderedRemove(0);
             self.mutex.unlock(io);
-        }
-        if (had_dead) {
-            self.mutex.lockUncancelable(io);
-            self.cond.broadcast(io);
-            self.mutex.unlock(io);
+
+            if (conn.ping()) {
+                conn.last_used_ns = nowNs();
+                self.mutex.lockUncancelable(io);
+                self.available.append(self.allocator, conn) catch {
+                    self.destroyLocked(conn);
+                    self.cond.broadcast(io);
+                    self.mutex.unlock(io);
+                    continue;
+                };
+                if (self.waiters > 0) self.cond.signal(io);
+                self.mutex.unlock(io);
+            } else {
+                self.mutex.lockUncancelable(io);
+                self.destroyLocked(conn);
+                self.cond.broadcast(io);
+                self.mutex.unlock(io);
+            }
         }
     }
 
     pub fn transaction(self: *ConnectionPool, comptime func: anytype, args: anytype) !void {
         const conn = try self.acquire();
-        defer self.release(conn) catch {};
+        var poisoned = false;
+        defer {
+            if (poisoned) {
+                self.discard(conn);
+            } else {
+                self.release(conn) catch {};
+            }
+        }
 
         try conn.begin();
-        // A failed rollback must not kill the process: the original error
-        // still propagates, and the connection is dropped by the pool's
-        // dead-connection sweep on release.
+        // A failed rollback must not kill the process AND must not return a
+        // connection with an open/aborted transaction back into `available`.
         errdefer conn.rollback() catch |e| {
-            logger.getLogger().errFmt("pool.transaction rollback failed: {t}", .{e});
+            poisoned = true;
+            logger.getLogger().errFmt("pool.transaction rollback failed (discarding conn): {t}", .{e});
         };
 
         try @call(.auto, func, .{conn} ++ args);
@@ -409,4 +495,20 @@ test "pool: double release is rejected instead of corrupting the available list"
     const conn = try pool.acquire();
     try pool.release(conn);
     try std.testing.expectError(error.AlreadyReleased, pool.release(conn));
+}
+
+test "pool: discard drops poisoned connection and replacement works" {
+    const a = std.testing.allocator;
+    const pool = try ConnectionPool.init(a, DBConfig.sqliteMemory(), 1);
+    defer pool.deinit();
+
+    const c1 = try pool.acquire();
+    pool.discard(c1);
+    try std.testing.expectEqual(@as(usize, 0), pool.current_connections);
+
+    // Next acquire must transparently open a fresh replacement connection.
+    const c2 = try pool.acquire();
+    defer pool.release(c2) catch {};
+    try std.testing.expectEqual(@as(usize, 1), pool.current_connections);
+    _ = try c2.exec("SELECT 1");
 }

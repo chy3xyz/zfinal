@@ -47,19 +47,15 @@ pub const MySQLDB = struct {
         var u_buf: [256]u8 = undefined;
         var p_buf: [256]u8 = undefined;
         var d_buf: [256]u8 = undefined;
+        defer {
+            @memset(&p_buf, 0);
+            @memset(&u_buf, 0);
+        }
 
-        const h_slice = try std.fmt.bufPrint(&h_buf, "{s}", .{config.host orelse "localhost"});
-        h_buf[h_slice.len] = 0;
-        const h: [:0]const u8 = h_buf[0..h_slice.len :0];
-        const u_slice = try std.fmt.bufPrint(&u_buf, "{s}", .{config.username orelse "root"});
-        u_buf[u_slice.len] = 0;
-        const u: [:0]const u8 = u_buf[0..u_slice.len :0];
-        const pw_slice = try std.fmt.bufPrint(&p_buf, "{s}", .{config.password orelse ""});
-        p_buf[pw_slice.len] = 0;
-        const pw: [:0]const u8 = p_buf[0..pw_slice.len :0];
-        const db_slice = try std.fmt.bufPrint(&d_buf, "{s}", .{config.database});
-        d_buf[db_slice.len] = 0;
-        const db: [:0]const u8 = d_buf[0..db_slice.len :0];
+        const h = try std.fmt.bufPrintSentinel(&h_buf, "{s}", .{config.host orelse "localhost"}, 0);
+        const u = try std.fmt.bufPrintSentinel(&u_buf, "{s}", .{config.username orelse "root"}, 0);
+        const pw = try std.fmt.bufPrintSentinel(&p_buf, "{s}", .{config.password orelse ""}, 0);
+        const db = try std.fmt.bufPrintSentinel(&d_buf, "{s}", .{config.database}, 0);
 
         // Set connect timeout BEFORE mysql_real_connect. mysql_options returns
         // 0 on success and a non-zero errno on failure.
@@ -234,14 +230,21 @@ pub const MySQLDB = struct {
 
         const n_cols: usize = @intCast(c.mysql_num_fields(meta));
         var columns = try self.allocator.alloc([]const u8, n_cols);
-        errdefer self.allocator.free(columns);
+        var filled_cols: usize = 0;
+        var owned_by_rs = false;
+        errdefer if (!owned_by_rs) {
+            for (columns[0..filled_cols]) |col| self.allocator.free(col);
+            self.allocator.free(columns);
+        };
 
         const fields = c.mysql_fetch_fields(meta);
         for (0..n_cols) |i| {
             columns[i] = try self.allocator.dupe(u8, fields[i].name[0..@intCast(fields[i].name_length)]);
+            filled_cols += 1;
         }
 
         var result_set = ResultSet.init(self.allocator, columns);
+        owned_by_rs = true;
         errdefer result_set.deinit();
 
         // Build one ColumnBuf per output column with the matching MYSQL_BIND
@@ -307,8 +310,9 @@ pub const MySQLDB = struct {
             }
 
             var cells = try self.allocator.alloc(Cell, n_cols);
+            var filled_cells: usize = 0;
             errdefer {
-                for (cells) |cell| switch (cell) {
+                for (cells[0..filled_cells]) |cell| switch (cell) {
                     .text => |t| self.allocator.free(t),
                     .blob => |b| self.allocator.free(b),
                     else => {},
@@ -317,6 +321,7 @@ pub const MySQLDB = struct {
             }
             for (0..n_cols) |i| {
                 cells[i] = try readMysqlCell(self.allocator, &col_bufs[i]);
+                filled_cells += 1;
             }
             try result_set.addRow(cells);
         }
@@ -444,11 +449,11 @@ pub const MySQLDB = struct {
     pub fn queryIter(self: *MySQLDB, sql: [:0]const u8, params: []const SqlParam) !MySQLIter {
         const cxn = self.conn orelse return error.ConnectionFailed;
         const stmt = c.mysql_stmt_init(cxn) orelse return error.StmtInitFailed;
+        errdefer _ = c.mysql_stmt_close(stmt);
 
         if (c.mysql_stmt_prepare(stmt, sql.ptr, sql.len) != 0) {
             const d = extractMysqlStmtDiag(stmt);
             std.debug.print("MySQL stmt prepare failed [errno {s}]: {s}\n", .{ d.raw, d.message });
-            _ = c.mysql_stmt_close(stmt);
             return diag.toError(d.code);
         }
 
@@ -458,14 +463,12 @@ pub const MySQLDB = struct {
         if (c.mysql_stmt_bind_param(stmt, bind.bind.items.ptr)) {
             const d = extractMysqlStmtDiag(stmt);
             std.debug.print("MySQL bind failed [errno {s}]: {s}\n", .{ d.raw, d.message });
-            _ = c.mysql_stmt_close(stmt);
             return diag.toError(d.code);
         }
 
         if (c.mysql_stmt_execute(stmt) != 0) {
             const d = extractMysqlStmtDiag(stmt);
             std.debug.print("MySQL stmt execute failed [errno {s}]: {s}\n", .{ d.raw, d.message });
-            _ = c.mysql_stmt_close(stmt);
             return diag.toError(d.code);
         }
 
@@ -490,12 +493,14 @@ pub const MySQLDB = struct {
         const fields = c.mysql_fetch_fields(meta);
 
         var col_names = try self.allocator.alloc([]const u8, n_cols);
+        var filled_names: usize = 0;
         errdefer {
-            for (col_names) |n| if (n.len > 0) self.allocator.free(n);
+            for (col_names[0..filled_names]) |n| self.allocator.free(n);
             self.allocator.free(col_names);
         }
         for (0..n_cols) |i| {
             col_names[i] = try self.allocator.dupe(u8, fields[i].name[0..@intCast(fields[i].name_length)]);
+            filled_names += 1;
         }
 
         var col_bufs = try self.allocator.alloc(ColumnBuf, n_cols);
@@ -584,8 +589,9 @@ pub const MySQLDB = struct {
             }
 
             var cells = try self.allocator.alloc(Cell, self.n_cols);
+            var filled_cells: usize = 0;
             errdefer {
-                for (cells) |cell| switch (cell) {
+                for (cells[0..filled_cells]) |cell| switch (cell) {
                     .text => |t| self.allocator.free(t),
                     .blob => |b| self.allocator.free(b),
                     else => {},
@@ -594,6 +600,7 @@ pub const MySQLDB = struct {
             }
             for (0..self.n_cols) |i| {
                 cells[i] = try readMysqlCell(self.allocator, &self.col_bufs[i]);
+                filled_cells += 1;
             }
             return Row{ .cells = cells, .allocator = self.allocator };
         }
@@ -632,6 +639,7 @@ pub const MySQLDB = struct {
             .lengths = std.ArrayList(c_ulong).empty,
             .is_nulls = std.ArrayList(bool).empty,
         };
+        errdefer freeMysqlBind(allocator, &data);
 
         // Pre-allocate all ArrayLists to prevent reallocation during the loop.
         // MYSQL_BIND stores pointers into the other ArrayLists — reallocation
@@ -688,7 +696,7 @@ pub const MySQLDB = struct {
                         .length = &data.lengths.items[data.lengths.items.len - 1],
                     });
                 },
-                .text, .blob => |v| {
+                .text => |v| {
                     data.is_nulls.appendAssumeCapacity(false);
                     data.ints.appendAssumeCapacity(0);
                     data.reals.appendAssumeCapacity(0);
@@ -696,6 +704,20 @@ pub const MySQLDB = struct {
                     data.lengths.appendAssumeCapacity(@intCast(v.len));
                     data.bind.appendAssumeCapacity(.{
                         .buffer_type = c.MYSQL_TYPE_STRING,
+                        .buffer = @ptrCast(@constCast(v.ptr)),
+                        .buffer_length = @intCast(v.len),
+                        .is_null = &data.is_nulls.items[data.is_nulls.items.len - 1],
+                        .length = &data.lengths.items[data.lengths.items.len - 1],
+                    });
+                },
+                .blob => |v| {
+                    data.is_nulls.appendAssumeCapacity(false);
+                    data.ints.appendAssumeCapacity(0);
+                    data.reals.appendAssumeCapacity(0);
+                    data.strings.appendAssumeCapacity(v);
+                    data.lengths.appendAssumeCapacity(@intCast(v.len));
+                    data.bind.appendAssumeCapacity(.{
+                        .buffer_type = c.MYSQL_TYPE_BLOB,
                         .buffer = @ptrCast(@constCast(v.ptr)),
                         .buffer_length = @intCast(v.len),
                         .is_null = &data.is_nulls.items[data.is_nulls.items.len - 1],
@@ -719,11 +741,17 @@ pub const MySQLDB = struct {
     fn readResult(allocator: std.mem.Allocator, res: *c.MYSQL_RES) !ResultSet {
         const n_cols: usize = @intCast(c.mysql_num_fields(res));
         var columns = try allocator.alloc([]const u8, n_cols);
-        errdefer allocator.free(columns);
+        var filled_cols: usize = 0;
+        var owned_by_rs = false;
+        errdefer if (!owned_by_rs) {
+            for (columns[0..filled_cols]) |col| allocator.free(col);
+            allocator.free(columns);
+        };
 
         const fields = c.mysql_fetch_fields(res);
         for (0..n_cols) |i| {
             columns[i] = try allocator.dupe(u8, fields[i].name[0..@intCast(fields[i].name_length)]);
+            filled_cols += 1;
         }
 
         // Cache field types so the row loop can dispatch typed decodes.
@@ -736,6 +764,7 @@ pub const MySQLDB = struct {
         for (0..n_cols) |i| col_types[i] = fields[i].type;
 
         var result_set = ResultSet.init(allocator, columns);
+        owned_by_rs = true;
         errdefer result_set.deinit();
 
         while (true) {
@@ -743,8 +772,9 @@ pub const MySQLDB = struct {
             const lengths = c.mysql_fetch_lengths(res);
 
             var cells = try allocator.alloc(Cell, n_cols);
+            var filled_cells: usize = 0;
             errdefer {
-                for (cells) |cell| switch (cell) {
+                for (cells[0..filled_cells]) |cell| switch (cell) {
                     .text => |t| allocator.free(t),
                     .blob => |b| allocator.free(b),
                     else => {},
@@ -758,6 +788,7 @@ pub const MySQLDB = struct {
                     const len: usize = @intCast(lengths[i]);
                     cells[i] = try mysqlTextToCell(allocator, row[i][0..len], col_types[i]);
                 }
+                filled_cells += 1;
             }
             try result_set.addRow(cells);
         }

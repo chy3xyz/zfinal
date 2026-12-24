@@ -78,8 +78,8 @@ pub const CsvKit = struct {
     }
 
     /// 追加 CSV 换行符（LF，仅 Linux/macOS；Windows 应在外层处理 CRLF）
-    pub fn appendNewline(out: *std.ArrayList(u8)) !void {
-        try out.append(out.items.len, '\n');
+    pub fn appendNewline(allocator: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+        try out.append(allocator, '\n');
     }
 
     /// 将 CSV 内容写入文件（chunked write, 4KB chunks）
@@ -95,6 +95,7 @@ pub const CsvKit = struct {
             try wr.interface.writeAll(chunk);
             pos += chunk.len;
         }
+        try wr.interface.flush();
     }
 
     /// 读取 CSV 文件内容
@@ -104,8 +105,10 @@ pub const CsvKit = struct {
         defer file.close(io_instance.io);
         const stat = try file.stat(io_instance.io);
         const buf = try allocator.alloc(u8, @as(usize, @intCast(stat.size)));
+        errdefer allocator.free(buf);
         const bytes_read = try std.Io.File.readPositionalAll(file, io_instance.io, buf, 0);
-        return buf[0..bytes_read];
+        if (bytes_read == buf.len) return buf;
+        return try allocator.realloc(buf, bytes_read);
     }
 
     /// 解析一行 CSV 内容（RFC 4180）
@@ -132,11 +135,15 @@ pub const CsvKit = struct {
                     in_quote = !in_quote;
                 }
             } else if (c == ',' and !in_quote) {
-                try fields.append(allocator, try allocator.dupe(u8, std.mem.trim(u8, line[field_start..i], " \t")));
+                const field = try allocator.dupe(u8, std.mem.trim(u8, line[field_start..i], " \t"));
+                errdefer allocator.free(field);
+                try fields.append(allocator, field);
                 field_start = i + 1;
             }
         }
-        try fields.append(allocator, try allocator.dupe(u8, std.mem.trim(u8, line[field_start..], " \t")));
+        const last_field = try allocator.dupe(u8, std.mem.trim(u8, line[field_start..], " \t"));
+        errdefer allocator.free(last_field);
+        try fields.append(allocator, last_field);
 
         for (fields.items, 0..) |f, j| {
             if (f.len >= 2 and f[0] == '"' and f[f.len - 1] == '"') {
@@ -158,9 +165,7 @@ pub const CsvKit = struct {
             }
         }
 
-        const result = try allocator.dupe([]const u8, fields.items);
-        fields.deinit(allocator);
-        return result;
+        return try fields.toOwnedSlice(allocator);
     }
 
     /// 解析 CSV 内容，返回所有行（排除空行，自动检测 BOM 和 header）
@@ -189,13 +194,12 @@ pub const CsvKit = struct {
         var header_idx: i64 = -1;
 
         while (line_it.next()) |raw_line| {
-            var line = raw_line;
-            while (line.len > 0 and (line[0] == '\r' or line[0] == '\n')) line = line[1..];
+            const line = std.mem.trimEnd(u8, raw_line, "\r");
             if (line.len == 0) continue;
             line_idx += 1;
             const l = try allocator.dupe(u8, line);
             errdefer allocator.free(l);
-            try lines_out.append(l);
+            try lines_out.append(allocator, l);
             if (header_idx < 0 and std.mem.indexOf(u8, l, "公司名称") != null) {
                 header_idx = line_idx;
             }
@@ -259,4 +263,33 @@ test "CsvKit parseLine" {
     }
     try std.testing.expectEqual(@as(usize, 2), escaped.len);
     try std.testing.expectEqualStrings("say \"hi\"", escaped[0]);
+}
+
+test "CsvKit writeFile flushes small content and parseContent handles CRLF + BOM" {
+    const allocator = std.testing.allocator;
+    const io_instance = @import("../io_instance.zig");
+    const tmp = "test_csv_kit_flush.csv";
+    const sample = "\xEF\xBB\xBF公司名称,金额\r\nAcme,100\r\n";
+
+    try CsvKit.writeFile(tmp, sample);
+    defer std.Io.Dir.cwd().deleteFile(io_instance.io, tmp) catch {};
+
+    const read_back = try CsvKit.readFile(allocator, tmp);
+    defer allocator.free(read_back);
+    try std.testing.expectEqualStrings(sample, read_back);
+
+    const parsed = try CsvKit.parseContent(read_back, allocator);
+    defer {
+        for (parsed.lines) |l| allocator.free(l);
+        allocator.free(parsed.lines);
+    }
+    try std.testing.expectEqual(@as(i64, 1), parsed.header_idx);
+    try std.testing.expectEqual(@as(usize, 2), parsed.lines.len);
+    try std.testing.expectEqualStrings("公司名称,金额", parsed.lines[0]);
+    try std.testing.expectEqualStrings("Acme,100", parsed.lines[1]);
+
+    var nl_buf = std.ArrayList(u8).empty;
+    defer nl_buf.deinit(allocator);
+    try CsvKit.appendNewline(allocator, &nl_buf);
+    try std.testing.expectEqualStrings("\n", nl_buf.items);
 }

@@ -56,22 +56,22 @@ pub const MemoryStore = struct {
         self.mutex.lock(self.io) catch return error.MemoryLockFailed;
         defer self.mutex.unlock(self.io);
 
-        if (self.entries.count() >= self.max_entries) {
-            self.evictOldestLocked();
-        }
-
         const now = time_util.nowMillis();
         const sk = try storageKey(self.allocator, tenant_id, user_id, key);
         errdefer self.allocator.free(sk);
 
         if (self.entries.getPtr(sk)) |existing| {
-            self.allocator.free(sk);
             const owned_value = try self.allocator.dupe(u8, value);
+            self.allocator.free(sk);
             self.allocator.free(existing.value);
             existing.value = owned_value;
             existing.access_count += 1;
             existing.last_accessed_at = now;
             return;
+        }
+
+        if (self.entries.count() >= self.max_entries) {
+            self.evictOldestLocked();
         }
 
         const owned_logical = try self.allocator.dupe(u8, key);

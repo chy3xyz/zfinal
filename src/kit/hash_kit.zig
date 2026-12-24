@@ -52,6 +52,7 @@ pub const HashKit = struct {
         const decoded_len = try decoder.calcSizeForSlice(encoded);
 
         const result = try allocator.alloc(u8, decoded_len);
+        errdefer allocator.free(result);
         try decoder.decode(result, encoded);
 
         return result;
@@ -111,4 +112,7 @@ test "HashKit base64" {
     defer allocator.free(decoded);
 
     try std.testing.expectEqualStrings("hello", decoded);
+
+    // Invalid base64 must return error without leaking allocated buffer.
+    try std.testing.expectError(error.InvalidCharacter, HashKit.base64Decode(allocator, "!!!!"));
 }

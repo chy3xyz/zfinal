@@ -14,6 +14,25 @@ pub const OpCode = enum(u8) {
     close = 0x8,
     ping = 0x9,
     pong = 0xA,
+
+    pub fn fromRaw(raw: u8) ?OpCode {
+        return switch (raw) {
+            0x0 => .continuation,
+            0x1 => .text,
+            0x2 => .binary,
+            0x8 => .close,
+            0x9 => .ping,
+            0xA => .pong,
+            else => null,
+        };
+    }
+
+    pub fn isControl(self: OpCode) bool {
+        return switch (self) {
+            .close, .ping, .pong => true,
+            else => false,
+        };
+    }
 };
 
 /// WebSocket 帧
@@ -46,7 +65,7 @@ pub const Frame = struct {
 
         if ((byte1 & 0x70) != 0) return error.RsvBitsSet;
         const fin = (byte1 & 0x80) != 0;
-        const opcode = @as(OpCode, @fromBackingInt(@intCast(byte1 & 0x0F)));
+        const opcode = OpCode.fromRaw(byte1 & 0x0F) orelse return error.InvalidOpCode;
         const masked = (byte2 & 0x80) != 0;
         if (opts.require_client_mask and !masked) return error.MaskRequired;
         var payload_len: usize = @intCast(byte2 & 0x7F);
@@ -59,11 +78,15 @@ pub const Frame = struct {
             pos += 2;
         } else if (payload_len == 127) {
             if (data.len < pos + 8) return error.InvalidFrame;
-            payload_len = std.mem.readInt(u64, data[pos..][0..8], .big);
+            const raw_len = std.mem.readInt(u64, data[pos..][0..8], .big);
+            if (raw_len > max_payload_len) return error.PayloadTooLarge;
+            payload_len = @intCast(raw_len);
             pos += 8;
         }
 
         if (payload_len > max_payload_len) return error.PayloadTooLarge;
+        // RFC 6455 §5.5: control frames MUST NOT be fragmented and MUST have payload <= 125 bytes.
+        if (opcode.isControl() and (!fin or payload_len > 125)) return error.InvalidFrame;
 
         var mask: [4]u8 = undefined;
         if (masked) {
@@ -117,11 +140,9 @@ pub const Frame = struct {
         } else {
             byte2 |= 127;
             try buffer.append(allocator, byte2);
-            var i: usize = 56;
-            while (i >= 0) : (i -= 8) {
-                try buffer.append(allocator, @intCast((payload_len >> @intCast(i)) & 0xFF));
-                if (i == 0) break;
-            }
+            var ext: [8]u8 = undefined;
+            std.mem.writeInt(u64, &ext, @intCast(payload_len), .big);
+            try buffer.appendSlice(allocator, &ext);
         }
 
         // Payload
@@ -138,7 +159,7 @@ pub const WebSocket = struct {
     /// Set on close/EOF. Atomic because the reader (handler), a reaper and a
     /// broadcaster can observe/cross it concurrently.
     closed: std.atomic.Value(bool) = .init(false),
-    close_sent: bool = false,
+    close_sent: std.atomic.Value(bool) = .init(false),
     /// Reference count. Starts at 1 for the creator; `addConnection` adds one
     /// for the manager list and each snapshot adds one. The last `unref`
     /// closes the socket and frees the object.
@@ -148,11 +169,13 @@ pub const WebSocket = struct {
     /// Buffer for reassembling fragmented messages.
     frag_buf: std.ArrayList(u8) = undefined,
     frag_opcode: OpCode = .text,
+    in_fragment: bool = false,
     /// 4KB sockread cache — small frames share one refill (header/mask/payload).
     read_buf: [4096]u8 = undefined,
     buf_reader: ?sockread.BufReader = null,
-    /// Mono ms of last successful read/write (for idle checks).
-    last_activity_ms: i64 = 0,
+    /// Mono ms of last successful read/write (for idle checks). Atomic because
+    /// reader, broadcaster, and reaper threads access it concurrently.
+    last_activity_ms: std.atomic.Value(i64) = .init(0),
     /// Close with 1001 when idle longer than this (0 = disabled).
     idle_timeout_ms: i64 = 0,
     /// Per-read poll deadline (ms) for frame reads; 0 = block forever.
@@ -166,7 +189,7 @@ pub const WebSocket = struct {
             .allocator = allocator,
             .stream = stream,
             .frag_buf = std.ArrayList(u8).empty,
-            .last_activity_ms = monoMs(),
+            .last_activity_ms = std.atomic.Value(i64).init(monoMs()),
         };
     }
 
@@ -188,13 +211,13 @@ pub const WebSocket = struct {
     }
 
     fn touch(self: *WebSocket) void {
-        self.last_activity_ms = monoMs();
+        self.last_activity_ms.store(monoMs(), .monotonic);
     }
 
     /// True when `idle_timeout_ms > 0` and no activity within the window.
     pub fn isIdle(self: *const WebSocket) bool {
         if (self.idle_timeout_ms <= 0) return false;
-        return monoMs() - self.last_activity_ms >= self.idle_timeout_ms;
+        return monoMs() - self.last_activity_ms.load(.monotonic) >= self.idle_timeout_ms;
     }
 
     /// If idle, send close 1001 and mark closed. Returns true when closed due to idle.
@@ -289,6 +312,10 @@ pub const WebSocket = struct {
     /// Send a large message as fragmented frames (chunked at ~4KB boundaries).
     /// Use this for messages > 8KB to avoid buffer overflow at the receiver.
     pub fn sendFragmented(self: *WebSocket, opcode: OpCode, data: []const u8) !void {
+        if (data.len == 0) {
+            try self.writeFrame(opcode, data);
+            return;
+        }
         const io = io_instance.io;
         self.write_mutex.lockUncancelable(io);
         defer self.write_mutex.unlock(io);
@@ -309,12 +336,12 @@ pub const WebSocket = struct {
             try writer.interface.flush();
             offset = end;
         }
+        self.touch();
     }
 
     /// Send close frame with status code and optional reason.
     pub fn sendClose(self: *WebSocket, code: u16, reason: []const u8) void {
-        if (self.close_sent) return;
-        self.close_sent = true;
+        if (self.close_sent.swap(true, .acq_rel)) return;
 
         var buf: [125]u8 = undefined;
         std.mem.writeInt(u16, buf[0..2], code, .big);
@@ -326,14 +353,15 @@ pub const WebSocket = struct {
     }
 
     /// Read one RFC 6455 frame via buffered sockread (bypasses Threaded Io net_read).
-    /// Server path: rejects RSV≠0 and unmasked client frames.
+    /// Server path: rejects RSV≠0, invalid opcodes, fragmented/oversized control frames,
+    /// and unmasked client frames.
     fn readFrame(self: *WebSocket) !Frame {
         var header: [2]u8 = undefined;
         try self.readExact(&header);
 
         if ((header[0] & 0x70) != 0) return error.RsvBitsSet;
         const fin = (header[0] & 0x80) != 0;
-        const opcode: OpCode = @fromBackingInt(@intCast(header[0] & 0x0F));
+        const opcode = OpCode.fromRaw(header[0] & 0x0F) orelse return error.InvalidOpCode;
         const masked = (header[1] & 0x80) != 0;
         if (!masked) return error.MaskRequired;
         var payload_len: usize = header[1] & 0x7F;
@@ -345,10 +373,13 @@ pub const WebSocket = struct {
         } else if (payload_len == 127) {
             var ext: [8]u8 = undefined;
             try self.readExact(&ext);
-            payload_len = @intCast(std.mem.readInt(u64, &ext, .big));
+            const raw_len = std.mem.readInt(u64, &ext, .big);
+            if (raw_len > max_payload_len) return error.PayloadTooLarge;
+            payload_len = @intCast(raw_len);
         }
 
         if (payload_len > max_payload_len) return error.PayloadTooLarge;
+        if (opcode.isControl() and (!fin or payload_len > 125)) return error.InvalidFrame;
 
         var mask: [4]u8 = undefined;
         try self.readExact(&mask);
@@ -399,12 +430,20 @@ pub const WebSocket = struct {
                     return error.ConnectionClosed;
                 },
                 .continuation => {
+                    errdefer frame.deinit();
+                    if (!self.in_fragment) return error.InvalidFrame;
+                    if (self.frag_buf.items.len + frame.payload.len > max_payload_len) {
+                        self.frag_buf.clearRetainingCapacity();
+                        self.in_fragment = false;
+                        return error.PayloadTooLarge;
+                    }
                     const fin = frame.fin;
                     try self.frag_buf.appendSlice(self.allocator, frame.payload);
                     frame.deinit();
                     if (fin) {
                         const complete = try self.allocator.dupe(u8, self.frag_buf.items);
                         self.frag_buf.clearRetainingCapacity();
+                        self.in_fragment = false;
                         return Frame{
                             .fin = true,
                             .opcode = self.frag_opcode,
@@ -416,8 +455,15 @@ pub const WebSocket = struct {
                     continue;
                 },
                 else => {
+                    if (self.in_fragment) {
+                        frame.deinit();
+                        return error.InvalidFrame;
+                    }
                     if (!frame.fin) {
+                        errdefer frame.deinit();
+                        self.frag_buf.clearRetainingCapacity();
                         self.frag_opcode = frame.opcode;
+                        self.in_fragment = true;
                         try self.frag_buf.appendSlice(self.allocator, frame.payload);
                         frame.deinit();
                         continue;
@@ -478,6 +524,21 @@ test "websocket frame parse rejects rsv" {
     const allocator = std.testing.allocator;
     const raw = [_]u8{ 0x91, 0x85, 0, 0, 0, 0, 'H', 'e', 'l', 'l', 'o' }; // RSV1 + TEXT + masked
     try std.testing.expectError(error.RsvBitsSet, Frame.parseOpts(&raw, allocator, .{ .require_client_mask = true }));
+}
+
+test "websocket frame parse rejects reserved opcode and fragmented control frame" {
+    const allocator = std.testing.allocator;
+    // Reserved opcode 0x3 (previously panicked in @fromBackingInt)
+    const bad_op = [_]u8{ 0x83, 0x80, 0, 0, 0, 0 };
+    try std.testing.expectError(error.InvalidOpCode, Frame.parseOpts(&bad_op, allocator, .{ .require_client_mask = true }));
+
+    // Fragmented ping (FIN=0, opcode=0x9) violates RFC 6455 §5.5
+    const frag_ping = [_]u8{ 0x09, 0x80, 0, 0, 0, 0 };
+    try std.testing.expectError(error.InvalidFrame, Frame.parseOpts(&frag_ping, allocator, .{ .require_client_mask = true }));
+
+    // 64-bit oversized payload length
+    const huge = [_]u8{ 0x82, 0xFF, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    try std.testing.expectError(error.PayloadTooLarge, Frame.parseOpts(&huge, allocator, .{ .require_client_mask = true }));
 }
 
 test "queryParamFromTarget parses handshake query" {

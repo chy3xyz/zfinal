@@ -26,6 +26,10 @@ pub const UploadFile = struct {
 
     /// 保存文件到目录，使用安全文件名（去除路径分量）
     pub fn saveToDir(self: *UploadFile, dir: []const u8) !void {
+        // 拒绝 NUL 字节和 Windows 反斜杠（POSIX 上 basename 不会剥离 `\`）
+        if (std.mem.indexOfAny(u8, self.filename, &.{ 0, '\\' }) != null) {
+            return error.InvalidFilename;
+        }
         // 提取安全文件名：只取最后的路径分量，防止路径遍历
         const safe_name = std.Io.Dir.path.basename(self.filename);
         if (safe_name.len == 0 or std.mem.eql(u8, safe_name, ".") or std.mem.eql(u8, safe_name, "..")) {
@@ -44,16 +48,32 @@ pub const MultipartParser = struct {
     boundary: []const u8,
 
     pub fn init(allocator: std.mem.Allocator, content_type: []const u8) !MultipartParser {
-        // 从 Content-Type 中提取 boundary
-        // 例如: "multipart/form-data; boundary=----WebKitFormBoundary..."
-        const boundary_prefix = "boundary=";
-        const boundary_start = std.mem.indexOf(u8, content_type, boundary_prefix) orelse return error.NoBoundary;
-        const boundary = content_type[boundary_start + boundary_prefix.len ..];
+        // 从 Content-Type 中按 RFC 2046 提取 boundary（大小写不敏感，支持引号与后续参数）
+        // 例如: `multipart/form-data; boundary="----WebKitFormBoundary..."; charset=utf-8`
+        const boundary = extractBoundary(content_type) orelse return error.NoBoundary;
+        if (boundary.len == 0 or boundary.len > 256) return error.NoBoundary;
 
         return MultipartParser{
             .allocator = allocator,
             .boundary = boundary,
         };
+    }
+
+    fn extractBoundary(content_type: []const u8) ?[]const u8 {
+        var parts = std.mem.splitScalar(u8, content_type, ';');
+        while (parts.next()) |raw_part| {
+            const part = std.mem.trim(u8, raw_part, " \t");
+            const eq = std.mem.indexOfScalar(u8, part, '=') orelse continue;
+            const key = std.mem.trim(u8, part[0..eq], " \t");
+            if (!std.ascii.eqlIgnoreCase(key, "boundary")) continue;
+            var val = std.mem.trim(u8, part[eq + 1 ..], " \t");
+            if (val.len >= 2 and val[0] == '"' and val[val.len - 1] == '"') {
+                val = val[1 .. val.len - 1];
+            }
+            if (val.len == 0) return null;
+            return val;
+        }
+        return null;
     }
 
     /// 解析 multipart 数据
@@ -69,7 +89,6 @@ pub const MultipartParser = struct {
         // 构建完整的 boundary 标记
         var boundary_buf: [512]u8 = undefined;
         const full_boundary = try std.fmt.bufPrint(&boundary_buf, "--{s}", .{self.boundary});
-        _ = try std.fmt.bufPrint(&boundary_buf, "--{s}--", .{self.boundary}); // end_boundary for reference
 
         var pos: usize = 0;
 
@@ -95,21 +114,24 @@ pub const MultipartParser = struct {
             // 直接报错，而不是把剩余字节当成该 part 的内容。
             const next_boundary_pos = std.mem.indexOf(u8, body[pos..], full_boundary) orelse
                 return error.InvalidMultipart;
-            var content_end = pos + next_boundary_pos;
+            const next_boundary_abs = pos + next_boundary_pos;
+            var content_end = next_boundary_abs;
 
-            // 去除尾部的 \r\n
-            if (content_end >= 2 and body[content_end - 2] == '\r' and body[content_end - 1] == '\n') {
+            // 去除尾部的 \r\n（仅在属于本 part 内容区间内时剥离，避免回退到 pos 之前触发切片 panic）
+            if (content_end >= pos + 2 and body[content_end - 2] == '\r' and body[content_end - 1] == '\n') {
                 content_end -= 2;
             }
 
             const content = body[pos..content_end];
 
             // 解析 headers 获取文件信息
-            if (try self.parseFilePart(headers, content)) |file| {
+            if (try self.parseFilePart(headers, content)) |parsed_file| {
+                var file = parsed_file;
+                errdefer file.deinit();
                 try files.append(self.allocator, file);
             }
 
-            pos = content_end;
+            pos = next_boundary_abs;
         }
 
         return files;
@@ -120,39 +142,50 @@ pub const MultipartParser = struct {
         var filename: ?[]const u8 = null;
         var content_type: []const u8 = "application/octet-stream";
 
-        // 解析 Content-Disposition header
+        // 解析 Content-Disposition / Content-Type（MIME 头名大小写不敏感）
         var lines = std.mem.splitScalar(u8, headers, '\n');
         while (lines.next()) |line| {
             const trimmed = std.mem.trim(u8, line, &std.ascii.whitespace);
+            const colon = std.mem.indexOfScalar(u8, trimmed, ':') orelse continue;
+            const hdr_name = std.mem.trim(u8, trimmed[0..colon], " \t");
+            const hdr_val = std.mem.trim(u8, trimmed[colon + 1 ..], &std.ascii.whitespace);
 
-            if (std.mem.startsWith(u8, trimmed, "Content-Disposition:")) {
+            if (std.ascii.eqlIgnoreCase(hdr_name, "Content-Disposition")) {
                 // 提取 name 和 filename
-                if (std.mem.indexOf(u8, trimmed, "name=\"")) |name_start| {
+                if (std.mem.indexOf(u8, hdr_val, "name=\"")) |name_start| {
                     const name_begin = name_start + 6;
-                    const name_end = std.mem.indexOfScalarPos(u8, trimmed, name_begin, '"') orelse continue;
-                    field_name = trimmed[name_begin..name_end];
+                    const name_end = std.mem.indexOfScalarPos(u8, hdr_val, name_begin, '"') orelse continue;
+                    field_name = hdr_val[name_begin..name_end];
                 }
 
-                if (std.mem.indexOf(u8, trimmed, "filename=\"")) |filename_start| {
+                if (std.mem.indexOf(u8, hdr_val, "filename=\"")) |filename_start| {
                     const filename_begin = filename_start + 10;
-                    const filename_end = std.mem.indexOfScalarPos(u8, trimmed, filename_begin, '"') orelse continue;
-                    filename = trimmed[filename_begin..filename_end];
+                    const filename_end = std.mem.indexOfScalarPos(u8, hdr_val, filename_begin, '"') orelse continue;
+                    filename = hdr_val[filename_begin..filename_end];
                 }
-            } else if (std.mem.startsWith(u8, trimmed, "Content-Type:")) {
-                const type_start = std.mem.indexOf(u8, trimmed, ":") orelse continue;
-                content_type = std.mem.trim(u8, trimmed[type_start + 1 ..], &std.ascii.whitespace);
+            } else if (std.ascii.eqlIgnoreCase(hdr_name, "Content-Type")) {
+                content_type = hdr_val;
             }
         }
 
         // 只处理有 filename 的部分（文件上传）
         if (filename == null) return null;
 
+        const field_copy = try self.allocator.dupe(u8, field_name orelse "file");
+        errdefer self.allocator.free(field_copy);
+        const filename_copy = try self.allocator.dupe(u8, filename.?);
+        errdefer self.allocator.free(filename_copy);
+        const ct_copy = try self.allocator.dupe(u8, content_type);
+        errdefer self.allocator.free(ct_copy);
+        const data_copy = try self.allocator.dupe(u8, content);
+        errdefer self.allocator.free(data_copy);
+
         return UploadFile{
-            .field_name = try self.allocator.dupe(u8, field_name orelse "file"),
-            .filename = try self.allocator.dupe(u8, filename.?),
-            .content_type = try self.allocator.dupe(u8, content_type),
+            .field_name = field_copy,
+            .filename = filename_copy,
+            .content_type = ct_copy,
             .size = content.len,
-            .data = try self.allocator.dupe(u8, content),
+            .data = data_copy,
             .allocator = self.allocator,
         };
     }
@@ -197,6 +230,30 @@ test "multipart: truncated body without a closing boundary errors" {
     var parser = try MultipartParser.init(allocator, content_type);
     // Must reject instead of silently treating the remaining bytes as content.
     try std.testing.expectError(error.InvalidMultipart, parser.parse(body));
+}
+
+test "multipart: empty part without trailing CRLF does not panic and quoted boundary works" {
+    const allocator = std.testing.allocator;
+    const content_type = "multipart/form-data; boundary=\"----Q\"; charset=utf-8";
+    const body =
+        "------Q\r\n" ++
+        "content-disposition: form-data; name=\"file\"; filename=\"empty.txt\"\r\n" ++
+        "content-type: text/plain\r\n" ++
+        "\r\n" ++
+        "------Q--";
+
+    var parser = try MultipartParser.init(allocator, content_type);
+    var files = try parser.parse(body);
+    defer {
+        for (files.items) |*file| file.deinit();
+        files.deinit(allocator);
+    }
+    try std.testing.expectEqual(@as(usize, 1), files.items.len);
+    try std.testing.expectEqualStrings("empty.txt", files.items[0].filename);
+    try std.testing.expectEqualStrings("", files.items[0].data);
+
+    // Reject empty boundary
+    try std.testing.expectError(error.NoBoundary, MultipartParser.init(allocator, "multipart/form-data; boundary="));
 }
 
 test "multipart: randomized inputs never crash, leak, or loop forever" {

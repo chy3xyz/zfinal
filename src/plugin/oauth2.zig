@@ -54,14 +54,26 @@ pub const OAuth2Client = struct {
         token_url: []const u8,
         redirect_uri: []const u8,
     ) !OAuth2Client {
+        const cid = try allocator.dupe(u8, client_id);
+        errdefer allocator.free(cid);
+        const csec = try allocator.dupe(u8, client_secret);
+        errdefer allocator.free(csec);
+        const auth_url = try allocator.dupe(u8, authorize_url);
+        errdefer allocator.free(auth_url);
+        const tok_url = try allocator.dupe(u8, token_url);
+        errdefer allocator.free(tok_url);
+        const redir = try allocator.dupe(u8, redirect_uri);
+        errdefer allocator.free(redir);
+        const http = try HttpClient.init(allocator, "");
+
         return .{
             .allocator = allocator,
-            .client_id = try allocator.dupe(u8, client_id),
-            .client_secret = try allocator.dupe(u8, client_secret),
-            .authorize_url = try allocator.dupe(u8, authorize_url),
-            .token_url = try allocator.dupe(u8, token_url),
-            .redirect_uri = try allocator.dupe(u8, redirect_uri),
-            .http = try HttpClient.init(allocator, ""),
+            .client_id = cid,
+            .client_secret = csec,
+            .authorize_url = auth_url,
+            .token_url = tok_url,
+            .redirect_uri = redir,
+            .http = http,
         };
     }
 
@@ -102,7 +114,9 @@ pub const OAuth2Client = struct {
         var list: std.ArrayList(u8) = .empty;
         errdefer list.deinit(self.allocator);
         try list.appendSlice(self.allocator, self.authorize_url);
-        try list.appendSlice(self.allocator, "?response_type=code");
+        const sep = if (std.mem.indexOfScalar(u8, self.authorize_url, '?') != null) "&" else "?";
+        try list.appendSlice(self.allocator, sep);
+        try list.appendSlice(self.allocator, "response_type=code");
         try list.appendSlice(self.allocator, "&client_id=");
         try appendEncoded(&list, self.allocator, self.client_id);
         try list.appendSlice(self.allocator, "&redirect_uri=");
@@ -190,13 +204,22 @@ pub const OAuth2Client = struct {
     fn postTokenHttp(self: *OAuth2Client, body: []const u8) !TokenResponse {
         if (self.auth_style == .basic) {
             const raw = try std.fmt.allocPrint(self.allocator, "{s}:{s}", .{ self.client_id, self.client_secret });
-            defer self.allocator.free(raw);
+            defer {
+                @memset(raw, 0);
+                self.allocator.free(raw);
+            }
             const enc_len = std.base64.standard.Encoder.calcSize(raw.len);
             const enc = try self.allocator.alloc(u8, enc_len);
-            defer self.allocator.free(enc);
+            defer {
+                @memset(enc, 0);
+                self.allocator.free(enc);
+            }
             _ = std.base64.standard.Encoder.encode(enc, raw);
             const auth = try std.fmt.allocPrint(self.allocator, "Basic {s}", .{enc});
-            defer self.allocator.free(auth);
+            defer {
+                @memset(auth, 0);
+                self.allocator.free(auth);
+            }
             const headers = [_]std.http.Header{
                 .{ .name = "content-type", .value = "application/x-www-form-urlencoded" },
                 .{ .name = "authorization", .value = auth },
@@ -260,7 +283,11 @@ pub const OAuth2Client = struct {
         if (obj.get("expires_in")) |e| {
             expires_in = switch (e) {
                 .integer => |i| if (i < 0) null else @intCast(i),
-                .float => |f| if (f < 0) null else @intFromFloat(f),
+                .float => |f| blk: {
+                    const max_safe: f64 = @floatFromInt(std.math.maxInt(u64) - 1024);
+                    if (!std.math.isFinite(f) or f < 0 or f > max_safe) break :blk null;
+                    break :blk @intFromFloat(f);
+                },
                 else => null,
             };
         }
@@ -349,6 +376,18 @@ test "oauth2: parse token json" {
 test "oauth2: parseTokenResponse rejects non-string access_token" {
     const a = std.testing.allocator;
     try std.testing.expectError(error.InvalidTokenJson, OAuth2Client.parseTokenResponse(a, "{\"access_token\":1}"));
+
+    // Oversized float expires_in must not panic in @intFromFloat
+    var tok = try OAuth2Client.parseTokenResponse(a, "{\"access_token\":\"ok\",\"expires_in\":1e30}");
+    defer tok.deinit();
+    try std.testing.expect(tok.expires_in == null);
+
+    // Authorize URL with existing query uses '&' instead of a second '?'
+    var oauth = try OAuth2Client.init(a, "cid", "sec", "https://a/x?tenant=acme", "https://a/t", "https://app/cb");
+    defer oauth.deinit();
+    const url = try oauth.buildAuthorizeUrl(null, "st");
+    defer a.free(url);
+    try std.testing.expect(std.mem.startsWith(u8, url, "https://a/x?tenant=acme&response_type=code"));
 }
 
 test "oauth2: parseTokenError extracts fields" {

@@ -363,8 +363,7 @@ pub fn build(b: *std.Build) void {
     }
     zf_mod.link_libc = true;
     zf_mod.linkSystemLibrary("sqlite3", .{});
-    if (enable_pg) zf_mod.linkSystemLibrary("pq", .{});
-    if (enable_mysql) zf_mod.linkSystemLibrary("mysqlclient", .{});
+    linkOptionalDbDrivers(zf_mod, enable_mysql, enable_pg, pg_lib orelse default_pg_lib);
     zf_mod.addImport("c_sqlite3", sqlite3_c_mod);
     if (mysql_zf_c_mod) |m| zf_mod.addImport("c_mysql", m);
     if (pg_zf_c_mod) |p| zf_mod.addImport("c_pg", p);

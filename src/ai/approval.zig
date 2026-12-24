@@ -204,6 +204,7 @@ pub const ApprovalFlow = struct {
         self.mutex.lock(self.io) catch return error.LockFailed;
         defer self.mutex.unlock(self.io);
         try self.pending.append(self.allocator, item);
+        errdefer _ = self.pending.pop();
         if (self.db) |db| {
             const tenant_param: SqlParam = if (item.tenant_id) |t| .{ .int = t } else .null;
             const deadline_param: SqlParam = if (item.deadline_ms) |d| .{ .int = d } else .null;
@@ -310,78 +311,74 @@ pub const ApprovalFlow = struct {
     }
 
     pub fn resolveForTenant(self: *ApprovalFlow, run_id: []const u8, approve: bool, tenant_id: ?i64) bool {
-        var found_mem = false;
-        self.mutex.lock(self.io) catch return false;
-        defer self.mutex.unlock(self.io);
-        for (self.pending.items, 0..) |p, i| {
-            if (std.mem.eql(u8, p.run_id, run_id)) {
+        // Own a copy of `run_id` up front: callers frequently pass `self.pending.items[i].run_id`,
+        // which `freePending` frees before DB update and `fireResolve`.
+        const id_copy = self.allocator.dupe(u8, run_id) catch return false;
+        defer self.allocator.free(id_copy);
+
+        const ok = blk: {
+            var found_mem = false;
+            self.mutex.lock(self.io) catch return false;
+            defer self.mutex.unlock(self.io);
+            for (self.pending.items, 0..) |p, i| {
+                if (std.mem.eql(u8, p.run_id, id_copy)) {
+                    if (tenant_id) |tid| {
+                        const pt = p.tenant_id orelse break :blk false;
+                        if (pt != tid) break :blk false;
+                    }
+                    self.rememberResolved(id_copy, approve) catch {};
+                    freePending(self.allocator, p);
+                    _ = self.pending.orderedRemove(i);
+                    found_mem = true;
+                    break;
+                }
+            }
+            var resolved_ok = found_mem;
+            if (self.db) |db| {
                 if (tenant_id) |tid| {
-                    const pt = p.tenant_id orelse return false;
-                    if (pt != tid) return false;
-                }
-                // Dupe into resolved BEFORE freePending — callers may pass p.run_id.
-                self.rememberResolved(run_id, approve) catch {};
-                freePending(self.allocator, p);
-                _ = self.pending.orderedRemove(i);
-                found_mem = true;
-                break;
-            }
-        }
-        var ok = found_mem;
-        if (self.db) |db| {
-            if (tenant_id) |tid| {
-                const check = [_]SqlParam{ .{ .text = run_id }, .{ .int = tid } };
-                var rs = db.queryParams(
-                    "SELECT 1 FROM ai_approval_pending WHERE run_id = ? AND status = 0 AND tenant_id = ? LIMIT 1",
-                    &check,
-                ) catch {
-                    if (found_mem) self.fireResolve(run_id, approve);
-                    return found_mem;
-                };
-                defer rs.deinit();
-                if (!rs.next()) {
-                    if (!found_mem) return false;
+                    const check = [_]SqlParam{ .{ .text = id_copy }, .{ .int = tid } };
+                    var rs = db.queryParams(
+                        "SELECT 1 FROM ai_approval_pending WHERE run_id = ? AND status = 0 AND tenant_id = ? LIMIT 1",
+                        &check,
+                    ) catch break :blk found_mem;
+                    defer rs.deinit();
+                    if (!rs.next()) {
+                        if (!found_mem) break :blk false;
+                    } else {
+                        const status_code: i64 = if (approve) 1 else 2;
+                        const upd = [_]SqlParam{ .{ .int = status_code }, .{ .text = id_copy }, .{ .int = tid } };
+                        db.execParams(
+                            "UPDATE ai_approval_pending SET status = ? WHERE run_id = ? AND status = 0 AND tenant_id = ?",
+                            &upd,
+                        ) catch break :blk found_mem;
+                        if (!found_mem) self.rememberResolved(id_copy, approve) catch {};
+                        resolved_ok = true;
+                    }
                 } else {
-                    const status_code: i64 = if (approve) 1 else 2;
-                    const upd = [_]SqlParam{ .{ .int = status_code }, .{ .text = run_id }, .{ .int = tid } };
-                    db.execParams(
-                        "UPDATE ai_approval_pending SET status = ? WHERE run_id = ? AND status = 0 AND tenant_id = ?",
-                        &upd,
-                    ) catch {
-                        if (found_mem) self.fireResolve(run_id, approve);
-                        return found_mem;
-                    };
-                    if (!found_mem) self.rememberResolved(run_id, approve) catch {};
-                    ok = true;
+                    const params = [_]SqlParam{.{ .text = id_copy }};
+                    var rs = db.queryParams(
+                        "SELECT 1 FROM ai_approval_pending WHERE run_id = ? AND status = 0 LIMIT 1",
+                        &params,
+                    ) catch break :blk found_mem;
+                    defer rs.deinit();
+                    const in_db = rs.next();
+                    if (!in_db and !found_mem) break :blk false;
+                    if (in_db) {
+                        const status_code: i64 = if (approve) 1 else 2;
+                        const upd = [_]SqlParam{ .{ .int = status_code }, .{ .text = id_copy } };
+                        db.execParams(
+                            "UPDATE ai_approval_pending SET status = ? WHERE run_id = ? AND status = 0",
+                            &upd,
+                        ) catch break :blk found_mem;
+                    }
+                    if (!found_mem) self.rememberResolved(id_copy, approve) catch {};
+                    resolved_ok = true;
                 }
-            } else {
-                const params = [_]SqlParam{.{ .text = run_id }};
-                var rs = db.queryParams(
-                    "SELECT 1 FROM ai_approval_pending WHERE run_id = ? AND status = 0 LIMIT 1",
-                    &params,
-                ) catch {
-                    if (found_mem) self.fireResolve(run_id, approve);
-                    return found_mem;
-                };
-                defer rs.deinit();
-                const in_db = rs.next();
-                if (!in_db and !found_mem) return false;
-                if (in_db) {
-                    const status_code: i64 = if (approve) 1 else 2;
-                    const upd = [_]SqlParam{ .{ .int = status_code }, .{ .text = run_id } };
-                    db.execParams(
-                        "UPDATE ai_approval_pending SET status = ? WHERE run_id = ? AND status = 0",
-                        &upd,
-                    ) catch {
-                        if (found_mem) self.fireResolve(run_id, approve);
-                        return found_mem;
-                    };
-                }
-                if (!found_mem) self.rememberResolved(run_id, approve) catch {};
-                ok = true;
             }
-        }
-        if (ok) self.fireResolve(run_id, approve);
+            break :blk resolved_ok;
+        };
+        // Fire hook AFTER releasing `self.mutex` so hooks may safely call `lookup()` without deadlocking.
+        if (ok) self.fireResolve(id_copy, approve);
         return ok;
     }
 
@@ -674,25 +671,34 @@ test "approval resolveForTenant rejects cross-tenant" {
     try std.testing.expect(flow.resolveForTenant(result.run_id, true, 7));
 }
 
-test "approval on_resolve hook fires" {
+test "approval on_resolve hook fires without deadlock or UAF on pending run_id" {
     const allocator = std.testing.allocator;
-    var seen: usize = 0;
+    const HookCtx = struct {
+        flow: *ApprovalFlow,
+        seen: usize = 0,
+        status: ResolveStatus = .unknown,
+    };
     const Hook = struct {
-        fn h(ctx: ?*anyopaque, _: []const u8, approved: bool) void {
-            const c: *usize = @ptrCast(@alignCast(ctx.?));
-            if (approved) c.* += 1;
+        fn h(ctx: ?*anyopaque, run_id: []const u8, approved: bool) void {
+            const hc: *HookCtx = @ptrCast(@alignCast(ctx.?));
+            if (approved) hc.seen += 1;
+            // Re-entrant lookup proves mutex was released before hook AND run_id is still valid.
+            hc.status = hc.flow.lookup(run_id);
         }
     };
     var flow = ApprovalFlow.init(allocator, std.testing.io, defaultPolicy);
     defer flow.deinit();
+    var hctx = HookCtx{ .flow = &flow };
     flow.on_resolve = Hook.h;
-    flow.on_resolve_ctx = @ptrCast(&seen);
+    flow.on_resolve_ctx = @ptrCast(&hctx);
     const steps = [_]ApprovalStep{.{ .name = "manager" }};
     var ctx = SkillContext{ .allocator = allocator };
     var result = try flow.submit(allocator, &ctx, "hook", 1, "r", &steps);
     defer result.deinit(allocator);
-    try std.testing.expect(flow.resolve(result.run_id, true));
-    try std.testing.expectEqual(@as(usize, 1), seen);
+    // Deliberately pass flow.pending.items[0].run_id (which freePending frees internally).
+    try std.testing.expect(flow.resolve(flow.pending.items[0].run_id, true));
+    try std.testing.expectEqual(@as(usize, 1), hctx.seen);
+    try std.testing.expectEqual(ResolveStatus.approved, hctx.status);
 }
 
 test "ToolGate denies gated tools" {

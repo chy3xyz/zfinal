@@ -13,14 +13,15 @@ pub fn Page(comptime T: type) type {
         allocator: std.mem.Allocator,
 
         pub fn init(allocator: std.mem.Allocator, list: []T, page_number: usize, page_size: usize, total_row: usize) Self {
-            std.debug.assert(page_size > 0);
-            std.debug.assert(page_number >= 1);
-            const total_page = if (total_row == 0) 0 else (total_row + page_size - 1) / page_size;
+            const safe_page = if (page_number < 1) 1 else page_number;
+            const safe_size = if (page_size < 1) 1 else page_size;
+            // Overflow-free ceiling division: avoids `total_row + safe_size - 1` wrap.
+            const total_page = if (total_row == 0) 0 else ((total_row - 1) / safe_size) + 1;
 
             return Self{
                 .list = list,
-                .page_number = page_number,
-                .page_size = page_size,
+                .page_number = safe_page,
+                .page_size = safe_size,
                 .total_page = total_page,
                 .total_row = total_row,
                 .allocator = allocator,
@@ -62,10 +63,10 @@ pub fn buildPaginationSql(
     page_number: usize,
     page_size: usize,
 ) ![]const u8 {
-    std.debug.assert(page_size > 0);
-    std.debug.assert(page_number >= 1);
-    const offset = (page_number - 1) * page_size;
-    return try std.fmt.allocPrint(allocator, "{s} LIMIT {d} OFFSET {d}", .{ base_sql, page_size, offset });
+    const safe_page = if (page_number < 1) 1 else page_number;
+    const safe_size = if (page_size < 1) 1 else page_size;
+    const offset = std.math.mul(usize, safe_page - 1, safe_size) catch return error.InvalidPagination;
+    return try std.fmt.allocPrint(allocator, "{s} LIMIT {d} OFFSET {d}", .{ base_sql, safe_size, offset });
 }
 
 test "page totals" {
@@ -106,4 +107,15 @@ test "pagination sql" {
     defer allocator.free(sql);
 
     try std.testing.expectEqualStrings("SELECT * FROM users ORDER BY id LIMIT 10 OFFSET 10", sql);
+
+    // Zero page / zero size clamp to 1 safely instead of asserting.
+    const clamped = try buildPaginationSql(allocator, "SELECT * FROM users", 0, 0);
+    defer allocator.free(clamped);
+    try std.testing.expectEqualStrings("SELECT * FROM users LIMIT 1 OFFSET 0", clamped);
+
+    // Overflowing offset returns error.InvalidPagination instead of panicking.
+    try std.testing.expectError(
+        error.InvalidPagination,
+        buildPaginationSql(allocator, "SELECT * FROM users", std.math.maxInt(usize), 2),
+    );
 }

@@ -49,8 +49,20 @@ pub const TlsKit = struct {
         defer file.close(io_instance.io);
         const stat = try file.stat(io_instance.io);
         if (stat.size > max_size) return error.BundleTooLarge;
-        const buf = try allocator.alloc(u8, @intCast(stat.size));
-        _ = try file.reader(io_instance.io, buf).interface.readAll(buf);
+        const expected: usize = @intCast(stat.size);
+        const buf = try allocator.alloc(u8, expected);
+        errdefer allocator.free(buf);
+        var rbuf: [4096]u8 = undefined;
+        var rdr = file.reader(io_instance.io, &rbuf);
+        var total: usize = 0;
+        while (total < expected) {
+            const n = try rdr.interface.readSliceShort(buf[total..]);
+            if (n == 0) break;
+            total += n;
+        }
+        if (total < expected) {
+            return try allocator.realloc(buf, total);
+        }
         return buf;
     }
 

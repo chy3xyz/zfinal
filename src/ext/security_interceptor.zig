@@ -26,14 +26,23 @@ pub fn createSecurityHeadersInterceptor(cfg: *const SecurityHeadersConfig) zfina
     };
 }
 
+fn isSafeRequestId(v: []const u8) bool {
+    if (v.len == 0 or v.len > 128) return false;
+    for (v) |c| {
+        if (c < 0x21 or c > 0x7e) return false;
+    }
+    return true;
+}
+
 /// Propagate or generate `X-Request-Id`; sets attr + typed `extension.RequestId`.
 pub fn createRequestIdInterceptor() zfinal.Interceptor {
     return zfinal.Interceptor{
         .name = "request_id",
         .before_ud = struct {
             fn before(ctx: *zfinal.Context, _: ?*anyopaque) !bool {
-                const id = if (ctx.getHeader("X-Request-Id")) |i|
-                    try ctx.allocator.dupe(u8, i)
+                const incoming = ctx.getHeader("X-Request-Id");
+                const id = if (incoming != null and isSafeRequestId(incoming.?))
+                    try ctx.allocator.dupe(u8, incoming.?)
                 else
                     try RandomKit.uuid(ctx.allocator);
                 defer ctx.allocator.free(id);

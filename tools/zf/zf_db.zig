@@ -155,32 +155,40 @@ pub fn parsePgDsn(allocator: std.mem.Allocator, url: []const u8) !PgDsnParts {
     if (std.mem.indexOfScalar(u8, rest, '@')) |at_pos| {
         const up = rest[0..at_pos];
         rest = rest[at_pos + 1 ..];
+        const new_user = if (std.mem.indexOfScalar(u8, up, ':')) |colon|
+            try allocator.dupe(u8, up[0..colon])
+        else
+            try allocator.dupe(u8, up);
+        errdefer allocator.free(new_user);
+        const new_password = if (std.mem.indexOfScalar(u8, up, ':')) |colon|
+            try allocator.dupe(u8, up[colon + 1 ..])
+        else
+            try allocator.dupe(u8, "");
         allocator.free(user);
         allocator.free(password);
-        if (std.mem.indexOfScalar(u8, up, ':')) |colon| {
-            user = try allocator.dupe(u8, up[0..colon]);
-            password = try allocator.dupe(u8, up[colon + 1 ..]);
-        } else {
-            user = try allocator.dupe(u8, up);
-            password = try allocator.dupe(u8, "");
-        }
+        user = new_user;
+        password = new_password;
     }
 
     if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
         const hp = rest[0..slash];
+        const new_db = try allocator.dupe(u8, rest[slash + 1 ..]);
         allocator.free(database);
-        database = try allocator.dupe(u8, rest[slash + 1 ..]);
+        database = new_db;
         if (std.mem.indexOfScalar(u8, hp, ':')) |colon| {
+            const new_host = try allocator.dupe(u8, hp[0..colon]);
             allocator.free(host);
-            host = try allocator.dupe(u8, hp[0..colon]);
+            host = new_host;
             port = std.fmt.parseInt(u16, hp[colon + 1 ..], 10) catch 5432;
         } else if (hp.len > 0) {
+            const new_host = try allocator.dupe(u8, hp);
             allocator.free(host);
-            host = try allocator.dupe(u8, hp);
+            host = new_host;
         }
     } else {
+        const new_db = try allocator.dupe(u8, rest);
         allocator.free(database);
-        database = try allocator.dupe(u8, rest);
+        database = new_db;
     }
 
     return .{
@@ -220,10 +228,28 @@ pub fn buildPgConninfo(allocator: std.mem.Allocator) ![:0]const u8 {
     return allocPgConninfo(allocator, host, port, user, password, database);
 }
 
+fn appendLibpqQuoted(allocator: std.mem.Allocator, out: *std.ArrayList(u8), key: []const u8, val: []const u8) !void {
+    try out.appendSlice(allocator, key);
+    try out.appendSlice(allocator, "='");
+    for (val) |ch| {
+        if (ch == '\'' or ch == '\\') try out.append(allocator, '\\');
+        try out.append(allocator, ch);
+    }
+    try out.appendSlice(allocator, "' ");
+}
+
 pub fn allocPgConninfo(allocator: std.mem.Allocator, host: []const u8, port: u16, user: []const u8, password: []const u8, database: []const u8) ![:0]const u8 {
-    var buf: [1024]u8 = undefined;
-    const s = try std.fmt.bufPrint(&buf, "host={s} port={d} dbname={s} user={s} password={s} client_encoding=UTF8", .{ host, port, database, user, password });
-    return allocZ(allocator, s);
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(allocator);
+    var port_buf: [16]u8 = undefined;
+    const port_str = try std.fmt.bufPrint(&port_buf, "{d}", .{port});
+    try appendLibpqQuoted(allocator, &out, "host", host);
+    try appendLibpqQuoted(allocator, &out, "port", port_str);
+    try appendLibpqQuoted(allocator, &out, "dbname", database);
+    try appendLibpqQuoted(allocator, &out, "user", user);
+    try appendLibpqQuoted(allocator, &out, "password", password);
+    try out.appendSlice(allocator, "client_encoding=UTF8");
+    return allocZ(allocator, out.items);
 }
 
 pub const MyDsnParts = struct {
@@ -262,32 +288,40 @@ pub fn parseMyDsn(allocator: std.mem.Allocator, url: []const u8) !MyDsnParts {
     if (std.mem.indexOfScalar(u8, rest, '@')) |at_pos| {
         const up = rest[0..at_pos];
         rest = rest[at_pos + 1 ..];
+        const new_user = if (std.mem.indexOfScalar(u8, up, ':')) |colon|
+            try allocZ(allocator, up[0..colon])
+        else
+            try allocZ(allocator, up);
+        errdefer allocator.free(new_user);
+        const new_password = if (std.mem.indexOfScalar(u8, up, ':')) |colon|
+            try allocZ(allocator, up[colon + 1 ..])
+        else
+            try allocZ(allocator, "");
         allocator.free(user);
         allocator.free(password);
-        if (std.mem.indexOfScalar(u8, up, ':')) |colon| {
-            user = try allocZ(allocator, up[0..colon]);
-            password = try allocZ(allocator, up[colon + 1 ..]);
-        } else {
-            user = try allocZ(allocator, up);
-            password = try allocZ(allocator, "");
-        }
+        user = new_user;
+        password = new_password;
     }
 
     if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
         const hp = rest[0..slash];
+        const new_db = try allocZ(allocator, rest[slash + 1 ..]);
         allocator.free(database);
-        database = try allocZ(allocator, rest[slash + 1 ..]);
+        database = new_db;
         if (std.mem.indexOfScalar(u8, hp, ':')) |colon| {
+            const new_host = try allocZ(allocator, hp[0..colon]);
             allocator.free(host);
-            host = try allocZ(allocator, hp[0..colon]);
+            host = new_host;
             port = std.fmt.parseInt(u16, hp[colon + 1 ..], 10) catch 3306;
         } else if (hp.len > 0) {
+            const new_host = try allocZ(allocator, hp);
             allocator.free(host);
-            host = try allocZ(allocator, hp);
+            host = new_host;
         }
     } else {
+        const new_db = try allocZ(allocator, rest);
         allocator.free(database);
-        database = try allocZ(allocator, rest);
+        database = new_db;
     }
 
     return .{
@@ -337,6 +371,7 @@ pub const SqliteDb = struct {
         var db: ?*sqlite_c.sqlite3 = null;
         const rc = sqlite_c.sqlite3_open(path.ptr, &db);
         if (rc != sqlite_c.SQLITE_OK or db == null) {
+            if (db) |d| _ = sqlite_c.sqlite3_close(d);
             std.debug.print("Failed to open SQLite database: {s}\n", .{path});
             return error.DbOpenFailed;
         }
@@ -350,6 +385,7 @@ pub const SqliteDb = struct {
     fn exec(self: SqliteDb, sql: [:0]const u8) !void {
         var err_msg: [*c]u8 = null;
         if (sqlite_c.sqlite3_exec(self.db, sql.ptr, null, null, &err_msg) != sqlite_c.SQLITE_OK) {
+            defer if (err_msg) |e| sqlite_c.sqlite3_free(e);
             std.debug.print("SQLite exec error: {s}\n", .{if (err_msg) |e| std.mem.sliceTo(e, 0) else "(no message)"});
             return error.SqlExecFailed;
         }
@@ -624,4 +660,24 @@ test "ZfDb helpers compile and default to SQLite" {
     defer allocator.free(escaped);
     try std.testing.expectEqualStrings("it''s a test", escaped);
     try std.testing.expect(driverTagFromEnv() == .sqlite);
+
+    // libpq conninfo must quote & escape spaces/quotes/backslashes to prevent parameter injection.
+    const ci = try allocPgConninfo(allocator, "db.local", 5432, "u'ser", "p'w sslmode=disable \\x", "mydb");
+    defer allocator.free(ci);
+    try std.testing.expect(std.mem.indexOf(u8, ci, "password='p\\'w sslmode=disable \\\\x'") != null);
+
+    var pg = try parsePgDsn(allocator, "postgres://alice:s3cr3t@pg.local:5433/app");
+    defer pg.deinit(allocator);
+    try std.testing.expectEqualStrings("alice", pg.user);
+    try std.testing.expectEqualStrings("s3cr3t", pg.password);
+    try std.testing.expectEqualStrings("pg.local", pg.host);
+    try std.testing.expectEqual(@as(u16, 5433), pg.port);
+    try std.testing.expectEqualStrings("app", pg.database);
+
+    var my = try parseMyDsn(allocator, "mysql://bob:pw@my.local:3307/shop");
+    defer my.deinit(allocator);
+    try std.testing.expectEqualStrings("bob", my.user);
+    try std.testing.expectEqualStrings("my.local", my.host);
+    try std.testing.expectEqual(@as(u16, 3307), my.port);
+    try std.testing.expectEqualStrings("shop", my.database);
 }

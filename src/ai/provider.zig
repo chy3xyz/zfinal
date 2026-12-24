@@ -156,6 +156,7 @@ pub const AiProvider = struct {
 
     pub fn freeResponse(self: *AiProvider, resp: *ChatResponse) void {
         if (resp.content.len > 0) self.allocator.free(resp.content);
+        if (resp.model.len > 0) self.allocator.free(resp.model);
         for (resp.tool_calls) |tc| {
             self.allocator.free(tc.id);
             self.allocator.free(tc.name);
@@ -268,8 +269,8 @@ pub const AiProvider = struct {
     /// 带重试的缓冲式请求主体（不再 acquire 限流）。
     /// `chatStream` 的零增量回退也复用它，避免直接绕过 `max_retries`。
     fn chatRetryLoop(self: *AiProvider, messages: []const ChatMsg, opts: ChatOpts) !ChatResponse {
-        var attempt: u8 = 0;
-        const max_attempts = opts.max_retries + 1;
+        var attempt: u16 = 0;
+        const max_attempts: u16 = @as(u16, opts.max_retries) + 1;
         var backoff = opts.retry_backoff_ms;
         while (true) {
             const result = self.chatWithUnlocked(messages, opts);
@@ -292,6 +293,9 @@ pub const AiProvider = struct {
             if (err == error.AllKeysExhausted) return error.RateLimited;
             return err;
         };
+        var key_released = false;
+        defer if (!key_released) self.finishKey(resolved.acquired, null);
+
         const body = try self.buildRequestBody(messages, opts);
         defer self.allocator.free(body);
 
@@ -304,6 +308,7 @@ pub const AiProvider = struct {
         };
 
         var http_resp = self.http.requestWith(.POST, self.endpoint, body, &headers) catch {
+            key_released = true;
             self.finishKey(resolved.acquired, error.ConnectionError);
             self.metrics.error_count += 1;
             return error.ConnectionError;
@@ -314,14 +319,17 @@ pub const AiProvider = struct {
         if (http_resp.status < 200 or http_resp.status >= 300) {
             self.metrics.error_count += 1;
             const mapped = mapHttpStatus(http_resp.status);
+            key_released = true;
             self.finishKey(resolved.acquired, mapped);
             return mapped;
         }
 
         const parsed = self.parseResponse(http_resp.body) catch |err| {
+            key_released = true;
             self.finishKey(resolved.acquired, err);
             return err;
         };
+        key_released = true;
         self.finishKey(resolved.acquired, null);
         if (parsed.tool_calls.len > 0) self.metrics.tool_call_responses += 1;
         return parsed;
@@ -348,6 +356,8 @@ pub const AiProvider = struct {
             if (err == error.AllKeysExhausted) return error.RateLimited;
             return err;
         };
+        var key_released = false;
+        defer if (!key_released) self.finishKey(resolved.acquired, null);
 
         var o = opts;
         o.stream = true;
@@ -370,10 +380,12 @@ pub const AiProvider = struct {
             // 已发出过增量（或已发出 done）：不能再回退，否则重复输出并吞掉原错误。
             if (acc.deltas_emitted > 0 or acc.saw_done) {
                 self.metrics.error_count += 1;
+                key_released = true;
                 self.finishKey(resolved.acquired, err);
                 return err;
             }
             // 零增量：安全回退，且复用重试循环。
+            key_released = true;
             self.finishKey(resolved.acquired, null);
             o.stream = false;
             var resp = try self.chatRetryLoop(messages, o);
@@ -393,6 +405,7 @@ pub const AiProvider = struct {
         if (http_resp.status < 200 or http_resp.status >= 300) {
             self.metrics.error_count += 1;
             const mapped = mapHttpStatus(http_resp.status);
+            key_released = true;
             self.finishKey(resolved.acquired, mapped);
             return mapped;
         }
@@ -405,6 +418,7 @@ pub const AiProvider = struct {
         const content = try self.allocator.dupe(u8, acc.content.items);
         errdefer self.allocator.free(content);
         const tool_calls = try acc.takeToolCalls(self.allocator);
+        key_released = true;
         self.finishKey(resolved.acquired, null);
         if (tool_calls.len > 0) self.metrics.tool_call_responses += 1;
         self.metrics.total_prompt_tokens += acc.prompt_tokens;
@@ -459,6 +473,7 @@ pub const AiProvider = struct {
         for (tcs.array.items) |item| {
             if (item != .object) continue;
             var d: StreamToolCallDelta = .{};
+            errdefer d.deinit(allocator);
             if (item.object.get("index")) |idx| {
                 d.index = switch (idx) {
                     .integer => |i| if (i < 0) 0 else @intCast(i),
@@ -500,7 +515,7 @@ pub const AiProvider = struct {
         for (messages, 0..) |m, i| {
             if (i > 0) try buf.appendSlice(a, ",");
             try buf.appendSlice(a, "{\"role\":\"");
-            try buf.appendSlice(a, m.role);
+            try escapeJson(a, &buf, m.role);
             try buf.appendSlice(a, "\"");
             if (m.tool_call_id) |tid| {
                 try buf.appendSlice(a, ",\"tool_call_id\":\"");
@@ -550,6 +565,7 @@ pub const AiProvider = struct {
 
     pub fn parseResponse(self: *AiProvider, body: []const u8) !ChatResponse {
         var resp = ChatResponse{};
+        errdefer self.freeResponse(&resp);
         const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, body, .{});
         defer parsed.deinit();
         if (parsed.value != .object) {
@@ -571,7 +587,9 @@ pub const AiProvider = struct {
             }
         }
         if (root.get("model")) |m| {
-            if (m == .string) resp.model = m.string;
+            if (m == .string and m.string.len > 0) {
+                resp.model = try self.allocator.dupe(u8, m.string);
+            }
         }
         const choices = root.get("choices") orelse {
             resp.content = try self.allocator.dupe(u8, "");
@@ -630,10 +648,15 @@ pub const AiProvider = struct {
                         .string => |s| s,
                         else => "{}",
                     } else "{}";
+                    const id_c = try self.allocator.dupe(u8, id);
+                    errdefer self.allocator.free(id_c);
+                    const name_c = try self.allocator.dupe(u8, name);
+                    errdefer self.allocator.free(name_c);
+                    const args_c = try self.allocator.dupe(u8, args);
                     list[n] = .{
-                        .id = try self.allocator.dupe(u8, id),
-                        .name = try self.allocator.dupe(u8, name),
-                        .arguments = try self.allocator.dupe(u8, args),
+                        .id = id_c,
+                        .name = name_c,
+                        .arguments = args_c,
                     };
                     n += 1;
                 }
@@ -793,10 +816,15 @@ const StreamAccum = struct {
             }
         }
         for (self.pending_tools.items) |*t| {
+            const id_c = try allocator.dupe(u8, t.id.items);
+            errdefer allocator.free(id_c);
+            const name_c = try allocator.dupe(u8, t.name.items);
+            errdefer allocator.free(name_c);
+            const args_c = try allocator.dupe(u8, t.arguments.items);
             out[n] = .{
-                .id = try allocator.dupe(u8, t.id.items),
-                .name = try allocator.dupe(u8, t.name.items),
-                .arguments = try allocator.dupe(u8, t.arguments.items),
+                .id = id_c,
+                .name = name_c,
+                .arguments = args_c,
             };
             n += 1;
         }
@@ -819,22 +847,19 @@ fn jsonInt(v: ?std.json.Value) usize {
     const x = v orelse return 0;
     return switch (x) {
         .integer => |i| if (i < 0) 0 else @intCast(i),
-        .float => |f| if (f < 0) 0 else @intFromFloat(f),
+        .float => |f| if (!std.math.isFinite(f) or f < 0 or f > 9007199254740992.0) 0 else @intFromFloat(f),
         else => 0,
     };
 }
 
 fn extractIntField(body: []const u8, field: []const u8) ?usize {
     const start = std.mem.indexOf(u8, body, field) orelse return null;
-    const vs = start + field.len;
-    var i: usize = vs;
+    var i: usize = start + field.len;
     while (i < body.len and (body[i] == ' ' or body[i] == '\t')) : (i += 1) {}
-    if (i >= body.len) return null;
-    var n: usize = 0;
-    while (i < body.len and body[i] >= '0' and body[i] <= '9') : (i += 1) {
-        n = n * 10 + (body[i] - '0');
-    }
-    return n;
+    const digits_start = i;
+    while (i < body.len and body[i] >= '0' and body[i] <= '9') : (i += 1) {}
+    if (i == digits_start) return null;
+    return std.fmt.parseInt(usize, body[digits_start..i], 10) catch null;
 }
 
 fn escapeJson(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), s: []const u8) !void {
@@ -845,6 +870,13 @@ fn escapeJson(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), s: []const 
             '\n' => try buf.appendSlice(allocator, "\\n"),
             '\r' => try buf.appendSlice(allocator, "\\r"),
             '\t' => try buf.appendSlice(allocator, "\\t"),
+            0x08 => try buf.appendSlice(allocator, "\\b"),
+            0x0c => try buf.appendSlice(allocator, "\\f"),
+            0x00...0x07, 0x0b, 0x0e...0x1f => {
+                var esc: [6]u8 = undefined;
+                const hex = std.fmt.bufPrint(&esc, "\\u{x:0>4}", .{c}) catch unreachable;
+                try buf.appendSlice(allocator, hex);
+            },
             else => try buf.append(allocator, c),
         }
     }
@@ -858,10 +890,11 @@ test "AiProvider parseResponse tool_calls" {
     defer provider.deinit();
 
     const body =
-        \\{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"ping","arguments":"{}"}}]}}],"usage":{"prompt_tokens":3,"completion_tokens":1}}
+        \\{"model":"deepseek-v4-flash","choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"ping","arguments":"{}"}}]}}],"usage":{"prompt_tokens":3,"completion_tokens":1}}
     ;
     var resp = try provider.parseResponse(body);
     defer provider.freeResponse(&resp);
+    try std.testing.expectEqualStrings("deepseek-v4-flash", resp.model);
     try std.testing.expectEqual(@as(usize, 1), resp.tool_calls.len);
     try std.testing.expectEqualStrings("ping", resp.tool_calls[0].name);
     try std.testing.expectEqual(@as(usize, 3), resp.prompt_tokens);

@@ -4,8 +4,10 @@ const std = @import("std");
 pub const PathKit = struct {
     /// 获取文件扩展名
     pub fn getExt(path: []const u8) ?[]const u8 {
-        if (std.mem.lastIndexOfScalar(u8, path, '.')) |dot_pos| {
-            return path[dot_pos + 1 ..];
+        const base = std.Io.Dir.path.basename(path);
+        if (std.mem.lastIndexOfScalar(u8, base, '.')) |dot_pos| {
+            if (dot_pos == 0 or dot_pos + 1 >= base.len) return null;
+            return base[dot_pos + 1 ..];
         }
         return null;
     }
@@ -62,6 +64,9 @@ test "PathKit getExt" {
     try std.testing.expectEqualStrings("txt", PathKit.getExt("file.txt").?);
     try std.testing.expectEqualStrings("zig", PathKit.getExt("path/to/file.zig").?);
     try std.testing.expect(PathKit.getExt("noext") == null);
+    try std.testing.expect(PathKit.getExt("dir.v1/noext") == null);
+    try std.testing.expect(PathKit.getExt(".gitignore") == null);
+    try std.testing.expect(PathKit.getExt("trailing.") == null);
 }
 
 test "PathKit join" {

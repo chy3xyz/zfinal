@@ -236,7 +236,6 @@ pub fn against(
     body: ?[]const u8,
 ) !Result {
     resetShutdown();
-    defer requestShutdown();
 
     var ready = std.atomic.Value(bool).init(false);
     var failed = std.atomic.Value(bool).init(false);
@@ -247,7 +246,10 @@ pub fn against(
         .failed = &failed,
     };
     const thread = try std.Thread.spawn(.{}, ServerThread.run, .{&thr_ctx});
-    defer thread.join();
+    defer {
+        requestShutdown();
+        thread.join();
+    }
 
     var waits: u32 = 0;
     while (!ready.load(.acquire)) : (waits += 1) {

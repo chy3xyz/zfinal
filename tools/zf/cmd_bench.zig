@@ -15,7 +15,13 @@ const BenchResult = struct {
 /// Fire N requests at URL with C concurrent workers. Print stats:
 /// RPS, p50/p95/p99 latency, total time, error rate.
 pub fn handleBench(allocator: std.mem.Allocator, url: []const u8, count: usize, concurrency: usize) !void {
-    std.debug.print("\n⚡ ZFinal Bench — {s} requests with concurrency={d}\n", .{ url, concurrency });
+    if (count == 0) {
+        std.debug.print("✗ Request count must be > 0\n", .{});
+        return;
+    }
+    const effective_concurrency = @max(@as(usize, 1), @min(concurrency, count));
+
+    std.debug.print("\n⚡ ZFinal Bench — {s} ({d} requests, concurrency={d})\n", .{ url, count, effective_concurrency });
     std.debug.print("════════════════════════════════════════════════════\n", .{});
 
     const parsed = parseUrl(url) orelse {
@@ -26,30 +32,36 @@ pub fn handleBench(allocator: std.mem.Allocator, url: []const u8, count: usize, 
     const results = try allocator.alloc(BenchResult, count);
     defer allocator.free(results);
 
-    var completed: usize = 0;
-    const start_ts = std.Io.Timestamp.now(zf_shared.io, .real);
+    var handles = try allocator.alloc(std.Thread, effective_concurrency);
+    defer allocator.free(handles);
 
-    var worker_idx: usize = 0;
-    while (worker_idx < concurrency) : (worker_idx += 1) {
+    var completed: usize = 0;
+    const start_ts = std.Io.Timestamp.now(zf_shared.io, .awake);
+
+    var spawned: usize = 0;
+    errdefer for (handles[0..spawned]) |h| h.join();
+
+    while (spawned < effective_concurrency) : (spawned += 1) {
         const worker = BenchWorker{
             .allocator = allocator,
             .host = parsed.host,
             .port = parsed.port,
             .path = parsed.path,
             .is_tls = parsed.is_tls,
-            .start_index = worker_idx,
-            .stride = concurrency,
+            .start_index = spawned,
+            .stride = effective_concurrency,
             .total = count,
             .results = results,
             .completed = &completed,
             .io = zf_shared.io,
         };
-        const handle = try std.Thread.spawn(.{ .stack_size = 1 * 1024 * 1024 }, runBenchWorker, .{worker});
-        handle.join();
+        handles[spawned] = try std.Thread.spawn(.{ .stack_size = 1 * 1024 * 1024 }, runBenchWorker, .{worker});
     }
+    for (handles[0..spawned]) |h| h.join();
 
-    const end_ts = std.Io.Timestamp.now(zf_shared.io, .real);
-    const elapsed_ns = end_ts.toNanoseconds() -% start_ts.toNanoseconds();
+    const end_ts = std.Io.Timestamp.now(zf_shared.io, .awake);
+    const diff_ns = end_ts.toNanoseconds() - start_ts.toNanoseconds();
+    const elapsed_ns: u64 = if (diff_ns > 0) @intCast(diff_ns) else 1;
     const elapsed_s = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000_000.0;
     try printBenchReport(allocator, results, elapsed_s);
 }
@@ -73,7 +85,8 @@ fn parseUrl(url: []const u8) ?ParsedUrl {
 
     const colon_idx = std.mem.indexOf(u8, host_port, ":");
     const host = if (colon_idx) |i| host_port[0..i] else host_port;
-    const port: u16 = if (colon_idx) |i| std.fmt.parseInt(u16, host_port[i + 1 ..], 10) catch 80 else 80;
+    const default_port: u16 = if (is_tls) 443 else 80;
+    const port: u16 = if (colon_idx) |i| std.fmt.parseInt(u16, host_port[i + 1 ..], 10) catch default_port else default_port;
 
     return .{
         .host = host,
@@ -98,13 +111,13 @@ const BenchWorker = struct {
 };
 
 fn runBenchWorker(w: BenchWorker) void {
-    _ = w.is_tls;
     var idx: usize = w.start_index;
     while (idx < w.total) : (idx += w.stride) {
-        const start_ts = std.Io.Timestamp.now(w.io, .real);
-        const result = benchRequest(w.allocator, w.host, w.port, w.path);
-        const end_ts = std.Io.Timestamp.now(w.io, .real);
-        const elapsed_us: u64 = @intCast(@divTrunc(end_ts.toNanoseconds() - start_ts.toNanoseconds(), 1000));
+        const start_ts = std.Io.Timestamp.now(w.io, .awake);
+        const result = benchRequest(w.allocator, w.is_tls, w.host, w.port, w.path);
+        const end_ts = std.Io.Timestamp.now(w.io, .awake);
+        const diff_ns = end_ts.toNanoseconds() - start_ts.toNanoseconds();
+        const elapsed_us: u64 = if (diff_ns > 0) @intCast(@divTrunc(diff_ns, 1000)) else 0;
         w.results[idx] = .{
             .latency_us = elapsed_us,
             .status = result.status,
@@ -119,13 +132,14 @@ const BenchRequestResult = struct {
     error_msg: ?[]const u8,
 };
 
-fn benchRequest(allocator: std.mem.Allocator, host: []const u8, port: u16, path: []const u8) BenchRequestResult {
+fn benchRequest(allocator: std.mem.Allocator, is_tls: bool, host: []const u8, port: u16, path: []const u8) BenchRequestResult {
     var client: std.http.Client = .{
         .allocator = allocator,
         .io = zf_shared.io,
     };
     defer client.deinit();
-    const url_str = std.fmt.allocPrint(allocator, "http://{s}:{d}{s}", .{ host, port, path }) catch {
+    const scheme: []const u8 = if (is_tls) "https" else "http";
+    const url_str = std.fmt.allocPrint(allocator, "{s}://{s}:{d}{s}", .{ scheme, host, port, path }) catch {
         return .{ .status = 0, .error_msg = "url alloc failed" };
     };
     defer allocator.free(url_str);
@@ -182,8 +196,8 @@ fn printBenchReport(allocator: std.mem.Allocator, results: []BenchResult, elapse
     std.debug.print("  Max:   {d} µs\n", .{max_us});
 
     std.debug.print("\nStatus codes:\n", .{});
-    for (status_hist, 1..) |count, code| {
-        if (count > 0) {
+    for (status_hist, 0..) |count, code| {
+        if (code > 0 and count > 0) {
             std.debug.print("  {d}xx: {d}\n", .{ code, count });
         }
     }

@@ -178,7 +178,7 @@ pub fn verifyWithOptions(
     const parts = try splitToken(token);
     const header = base64UrlDecode(allocator, parts.header_b64) catch return error.InvalidToken;
     defer allocator.free(header);
-    try requireAlg(header, .hs256);
+    try requireAlg(allocator, header, .hs256);
 
     const signing_input = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ parts.header_b64, parts.payload_b64 });
     defer allocator.free(signing_input);
@@ -212,7 +212,7 @@ pub fn verifyRs256(
     const parts = try splitToken(token);
     const header = base64UrlDecode(allocator, parts.header_b64) catch return error.InvalidToken;
     defer allocator.free(header);
-    try requireAlg(header, .rs256);
+    try requireAlg(allocator, header, .rs256);
 
     const signing_input = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ parts.header_b64, parts.payload_b64 });
     defer allocator.free(signing_input);
@@ -255,35 +255,43 @@ fn parseClaims(
     const payload = base64UrlDecode(allocator, payload_b64) catch return error.InvalidToken;
     defer allocator.free(payload);
 
-    const exp = parseJsonIntField(payload, "exp") orelse return error.MissingClaim;
-    if (now_unix >= exp + opts.leeway_sec) return error.TokenExpired;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, payload, .{}) catch return error.InvalidToken;
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidToken;
+    const obj = parsed.value.object;
 
-    if (parseJsonIntField(payload, "nbf")) |nbf| {
-        if (now_unix + opts.leeway_sec < nbf) return error.TokenNotYetValid;
+    const exp = jsonGetInt(obj, "exp") orelse return error.MissingClaim;
+    if (now_unix >= exp +| opts.leeway_sec) return error.TokenExpired;
+
+    const nbf = jsonGetInt(obj, "nbf") orelse 0;
+    if (obj.get("nbf") != null) {
+        if (now_unix +| opts.leeway_sec < nbf) return error.TokenNotYetValid;
     }
 
+    const iss_raw = jsonGetString(obj, "iss");
     if (opts.expected_iss) |want_iss| {
-        const got = parseJsonStringField(allocator, payload, "iss") catch return error.OutOfMemory;
-        defer if (got) |g| allocator.free(g);
-        if (got == null or !std.mem.eql(u8, got.?, want_iss)) return error.InvalidIssuer;
-    }
-    if (opts.expected_aud) |want_aud| {
-        const got = parseJsonStringField(allocator, payload, "aud") catch return error.OutOfMemory;
-        defer if (got) |g| allocator.free(g);
-        if (got == null or !std.mem.eql(u8, got.?, want_aud)) return error.InvalidAudience;
+        if (iss_raw == null or !std.mem.eql(u8, iss_raw.?, want_iss)) return error.InvalidIssuer;
     }
 
-    const sub = parseJsonStringField(allocator, payload, "sub") catch return error.OutOfMemory;
-    const sub_owned = sub orelse return error.MissingClaim;
+    const aud_raw = jsonGetString(obj, "aud");
+    if (opts.expected_aud) |want_aud| {
+        if (aud_raw == null or !std.mem.eql(u8, aud_raw.?, want_aud)) return error.InvalidAudience;
+    }
+
+    const sub_raw = jsonGetString(obj, "sub") orelse return error.MissingClaim;
+    const sub_owned = try allocator.dupe(u8, sub_raw);
     errdefer allocator.free(sub_owned);
-    const role = parseJsonStringField(allocator, payload, "role") catch return error.OutOfMemory;
+
+    const role = if (jsonGetString(obj, "role")) |r| try allocator.dupe(u8, r) else null;
     errdefer if (role) |r| allocator.free(r);
-    const iss = parseJsonStringField(allocator, payload, "iss") catch return error.OutOfMemory;
+
+    const iss = if (iss_raw) |i| try allocator.dupe(u8, i) else null;
     errdefer if (iss) |i| allocator.free(i);
-    const aud = parseJsonStringField(allocator, payload, "aud") catch return error.OutOfMemory;
+
+    const aud = if (aud_raw) |a| try allocator.dupe(u8, a) else null;
     errdefer if (aud) |a| allocator.free(a);
-    const iat = parseJsonIntField(payload, "iat") orelse 0;
-    const nbf = parseJsonIntField(payload, "nbf") orelse 0;
+
+    const iat = jsonGetInt(obj, "iat") orelse 0;
 
     return .{
         .sub = sub_owned,
@@ -296,6 +304,22 @@ fn parseClaims(
     };
 }
 
+fn jsonGetInt(obj: std.json.ObjectMap, key: []const u8) ?i64 {
+    const val = obj.get(key) orelse return null;
+    return switch (val) {
+        .integer => |n| n,
+        else => null,
+    };
+}
+
+fn jsonGetString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const val = obj.get(key) orelse return null;
+    return switch (val) {
+        .string => |s| s,
+        else => null,
+    };
+}
+
 fn macOk(signing_input: []const u8, secret: []const u8, sig_arr: [HmacSha256.mac_length]u8) bool {
     var expected: [HmacSha256.mac_length]u8 = undefined;
     HmacSha256.create(&expected, signing_input, secret);
@@ -304,17 +328,20 @@ fn macOk(signing_input: []const u8, secret: []const u8, sig_arr: [HmacSha256.mac
 
 const Alg = enum { hs256, rs256 };
 
-fn requireAlg(header_json: []const u8, want: Alg) JwtError!void {
-    if (std.mem.indexOf(u8, header_json, "\"alg\":\"none\"") != null or
-        std.mem.indexOf(u8, header_json, "\"alg\": \"none\"") != null)
-    {
-        return error.UnsupportedAlgorithm;
-    }
-    const ok = switch (want) {
-        .hs256 => std.mem.indexOf(u8, header_json, "HS256") != null,
-        .rs256 => std.mem.indexOf(u8, header_json, "RS256") != null,
+fn requireAlg(allocator: std.mem.Allocator, header_json: []const u8, want: Alg) JwtError!void {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, header_json, .{}) catch return error.InvalidToken;
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidToken;
+    const alg_val = parsed.value.object.get("alg") orelse return error.UnsupportedAlgorithm;
+    const alg_str = switch (alg_val) {
+        .string => |s| s,
+        else => return error.UnsupportedAlgorithm,
     };
-    if (!ok) return error.UnsupportedAlgorithm;
+    const expected = switch (want) {
+        .hs256 => "HS256",
+        .rs256 => "RS256",
+    };
+    if (!std.mem.eql(u8, alg_str, expected)) return error.UnsupportedAlgorithm;
 }
 
 fn verifyRs256Signature(
@@ -466,7 +493,12 @@ fn loadRsaPublicKeyDer(allocator: std.mem.Allocator, input: []const u8) JwtError
             return owned;
         }
     }
-    return try allocator.dupe(u8, trimmed);
+    if (rsa.PublicKey.parseDer(trimmed)) |_| {
+        return try allocator.dupe(u8, trimmed);
+    } else |_| {
+        const inner = unwrapSpki(trimmed) catch return error.InvalidPublicKey;
+        return try allocator.dupe(u8, inner);
+    }
 }
 
 fn decodePemBody(allocator: std.mem.Allocator, pem: []const u8) ![]u8 {
@@ -505,7 +537,18 @@ fn writeJsonEscaped(w: anytype, s: []const u8) !void {
         switch (c) {
             '"' => try w.writeAll("\\\""),
             '\\' => try w.writeAll("\\\\"),
-            else => try w.writeByte(c),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            0x08 => try w.writeAll("\\b"),
+            0x0c => try w.writeAll("\\f"),
+            else => {
+                if (c < 0x20) {
+                    try w.print("\\u{x:0>4}", .{c});
+                } else {
+                    try w.writeByte(c);
+                }
+            },
         }
     }
 }
@@ -525,38 +568,6 @@ fn base64UrlDecode(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
     errdefer allocator.free(out);
     try dec.decode(out, data);
     return out;
-}
-
-fn parseJsonIntField(json: []const u8, key: []const u8) ?i64 {
-    var key_buf: [64]u8 = undefined;
-    const pat = std.fmt.bufPrint(&key_buf, "\"{s}\":", .{key}) catch return null;
-    const idx = std.mem.indexOf(u8, json, pat) orelse return null;
-    var i = idx + pat.len;
-    while (i < json.len and (json[i] == ' ' or json[i] == '\t')) : (i += 1) {}
-    const start = i;
-    if (i < json.len and json[i] == '-') i += 1;
-    while (i < json.len and json[i] >= '0' and json[i] <= '9') : (i += 1) {}
-    if (i == start or (i == start + 1 and json[start] == '-')) return null;
-    return std.fmt.parseInt(i64, json[start..i], 10) catch null;
-}
-
-fn parseJsonStringField(allocator: std.mem.Allocator, json: []const u8, key: []const u8) !?[]u8 {
-    var key_buf: [64]u8 = undefined;
-    const pat = std.fmt.bufPrint(&key_buf, "\"{s}\":\"", .{key}) catch return null;
-    const idx = std.mem.indexOf(u8, json, pat) orelse return null;
-    var i = idx + pat.len;
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    while (i < json.len) : (i += 1) {
-        if (json[i] == '\\' and i + 1 < json.len) {
-            try out.append(allocator, json[i + 1]);
-            i += 1;
-            continue;
-        }
-        if (json[i] == '"') break;
-        try out.append(allocator, json[i]);
-    }
-    return try out.toOwnedSlice(allocator);
 }
 
 test "jwt: sign and verify roundtrip" {
@@ -606,6 +617,49 @@ test "jwt: rejects tampered token and alg none" {
     const forged = try std.fmt.allocPrint(allocator, "{s}.e30.x", .{none_hdr});
     defer allocator.free(forged);
     try std.testing.expectError(error.UnsupportedAlgorithm, verify(allocator, secret, forged, now));
+
+    // Spoofed alg in another header field must NOT bypass requireAlg
+    const spoof_hdr = try base64UrlEncode(allocator, "{\"alg\":\"none\",\"kid\":\"HS256\"}");
+    defer allocator.free(spoof_hdr);
+    const spoofed = try std.fmt.allocPrint(allocator, "{s}.e30.x", .{spoof_hdr});
+    defer allocator.free(spoofed);
+    try std.testing.expectError(error.UnsupportedAlgorithm, verify(allocator, secret, spoofed, now));
+}
+
+test "jwt: spaced JSON claims, embedded claim spoofing, and maxInt exp leeway" {
+    const allocator = std.testing.allocator;
+    const secret = "test-secret-key-32bytes-minimum!!";
+    const now: i64 = 1_700_000_000;
+
+    // Valid token with spaces after colons and an embedded fake "exp" inside "role"
+    const hdr_b64 = try base64UrlEncode(allocator, "{ \"alg\" : \"HS256\", \"typ\" : \"JWT\" }");
+    defer allocator.free(hdr_b64);
+    const pay_json = "{ \"role\": \"x,\\\"exp\\\":9999999999\", \"sub\": \"alice\\n1\", \"exp\": 1699999000 }";
+    const pay_b64 = try base64UrlEncode(allocator, pay_json);
+    defer allocator.free(pay_b64);
+    const si = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ hdr_b64, pay_b64 });
+    defer allocator.free(si);
+    var mac: [HmacSha256.mac_length]u8 = undefined;
+    HmacSha256.create(&mac, si, secret);
+    const sig_b64 = try base64UrlEncode(allocator, &mac);
+    defer allocator.free(sig_b64);
+    const tok = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ si, sig_b64 });
+    defer allocator.free(tok);
+
+    // Must see real exp (1699999000), not the spoofed 9999999999 inside role!
+    try std.testing.expectError(error.TokenExpired, verify(allocator, secret, tok, now));
+
+    // When not expired, spaced JSON + escape sequences decode properly
+    const claims = try verify(allocator, secret, tok, 1_699_998_000);
+    defer freeClaims(allocator, claims);
+    try std.testing.expectEqualStrings("alice\n1", claims.sub);
+
+    // exp = maxInt(i64) with positive leeway must not overflow/panic
+    const max_tok = try sign(allocator, secret, .{ .sub = "u", .exp = std.math.maxInt(i64) });
+    defer allocator.free(max_tok);
+    const max_claims = try verifyWithOptions(allocator, secret, max_tok, now, .{ .leeway_sec = 60 });
+    defer freeClaims(allocator, max_claims);
+    try std.testing.expectEqualStrings("u", max_claims.sub);
 }
 
 test "jwt: previous_secret rotation" {

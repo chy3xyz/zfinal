@@ -21,7 +21,7 @@ ZFinal targets API/BFF apps. Pin Zig 0.17.1. Prefer the GitHub Release tarball f
 ## Install
 
 ```
-zig fetch --save https://github.com/chy3xyz/zfinal/releases/download/v0.28.16/zfinal-v0.28.16.tar.gz
+zig fetch --save https://github.com/chy3xyz/zfinal/releases/download/v0.28.17/zfinal-v0.28.17.tar.gz
 ```
 
 ## Agent contract

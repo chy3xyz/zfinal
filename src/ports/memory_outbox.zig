@@ -3,6 +3,7 @@ const std = @import("std");
 const Outbox = @import("outbox.zig").Outbox;
 const Bus = @import("../bus/bus.zig").Bus;
 const DrainStats = @import("db_outbox.zig").DrainStats;
+const io_instance = @import("../io_instance.zig");
 
 pub const OutboxEvent = struct {
     event_type: []u8,
@@ -13,6 +14,7 @@ pub const OutboxEvent = struct {
 pub const MemoryOutbox = struct {
     events: std.ArrayList(OutboxEvent) = .empty,
     seen_keys: std.StringHashMapUnmanaged(void) = .{},
+    mutex: std.Io.Mutex = .init,
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator) MemoryOutbox {
@@ -35,7 +37,9 @@ pub const MemoryOutbox = struct {
         return .{ .ptr = self, .vtable = &vtable };
     }
 
-    pub fn len(self: *const MemoryOutbox) usize {
+    pub fn len(self: *MemoryOutbox) usize {
+        self.mutex.lockUncancelable(io_instance.io);
+        defer self.mutex.unlock(io_instance.io);
         return self.events.items.len;
     }
 
@@ -47,6 +51,8 @@ pub const MemoryOutbox = struct {
 
     /// Publish all pending events to `bus`; successful rows are removed.
     pub fn drainOnce(self: *MemoryOutbox, bus: Bus) !DrainStats {
+        self.mutex.lockUncancelable(io_instance.io);
+        defer self.mutex.unlock(io_instance.io);
         var st: DrainStats = .{};
         var i: usize = 0;
         while (i < self.events.items.len) {
@@ -73,14 +79,27 @@ pub const MemoryOutbox = struct {
     ) anyerror!void {
         _ = allocator;
         const self: *MemoryOutbox = @ptrCast(@alignCast(ptr));
-        const gop = try self.seen_keys.getOrPut(self.allocator, idempotency_key);
-        if (gop.found_existing) return;
-        gop.key_ptr.* = try self.allocator.dupe(u8, idempotency_key);
+        self.mutex.lockUncancelable(io_instance.io);
+        defer self.mutex.unlock(io_instance.io);
+        if (self.seen_keys.contains(idempotency_key)) return;
+
+        const seen_copy = try self.allocator.dupe(u8, idempotency_key);
+        errdefer self.allocator.free(seen_copy);
+        const et_copy = try self.allocator.dupe(u8, event_type);
+        errdefer self.allocator.free(et_copy);
+        const pl_copy = try self.allocator.dupe(u8, payload);
+        errdefer self.allocator.free(pl_copy);
+        const ik_copy = try self.allocator.dupe(u8, idempotency_key);
+        errdefer self.allocator.free(ik_copy);
+
         try self.events.append(self.allocator, .{
-            .event_type = try self.allocator.dupe(u8, event_type),
-            .payload = try self.allocator.dupe(u8, payload),
-            .idempotency_key = try self.allocator.dupe(u8, idempotency_key),
+            .event_type = et_copy,
+            .payload = pl_copy,
+            .idempotency_key = ik_copy,
         });
+        errdefer _ = self.events.pop();
+
+        try self.seen_keys.put(self.allocator, seen_copy, {});
     }
 
     const vtable = Outbox.VTable{ .append = appendImpl };

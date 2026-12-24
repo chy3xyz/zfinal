@@ -24,7 +24,7 @@ pub fn list(ctx: *zfinal.Context) !void {
         try redirect(ctx, "/admin/collections");
         return;
     };
-    if (!util.isValidIdentifier(table)) {
+    if (!util.isValidCollectionName(table)) {
         try redirect(ctx, "/admin/collections");
         return;
     }
@@ -124,23 +124,33 @@ pub fn list(ctx: *zfinal.Context) !void {
         for (rs.columns) |col| {
             const val = row.get(col) orelse "null";
             if (std.mem.eql(u8, col, "id")) {
-                try html.print(ctx.allocator, "<td class=\"p-4 first:pl-6 font-mono text-xs text-indigo-600 font-bold\">{s}</td>", .{val});
+                try html.appendSlice(ctx.allocator, "<td class=\"p-4 first:pl-6 font-mono text-xs text-indigo-600 font-bold\">");
+                try util.appendHtmlEscaped(ctx.allocator, &html, val);
+                try html.appendSlice(ctx.allocator, "</td>");
             } else {
-                try html.print(ctx.allocator, "<td class=\"p-4 text-sm text-gray-700 truncate max-w-[200px]\">{s}</td>", .{val});
+                try html.appendSlice(ctx.allocator, "<td class=\"p-4 text-sm text-gray-700 truncate max-w-[200px]\">");
+                try util.appendHtmlEscaped(ctx.allocator, &html, val);
+                try html.appendSlice(ctx.allocator, "</td>");
             }
         }
 
-        const id = row.get("id").?;
-        try html.print(ctx.allocator,
+        const id = row.get("id") orelse "";
+        try html.appendSlice(ctx.allocator,
             \\          <td class="p-4 pr-6 text-right">
-            \\            <form method="POST" action="/admin/collections/{s}/records/{s}/delete" class="inline" onsubmit="return confirm('WARNING: Are you sure you want to delete this record?');">
+            \\            <form method="POST" action="/admin/collections/
+        );
+        try util.appendHtmlEscaped(ctx.allocator, &html, table);
+        try html.appendSlice(ctx.allocator, "/records/");
+        try util.appendHtmlEscaped(ctx.allocator, &html, id);
+        try html.appendSlice(ctx.allocator,
+            \\/delete" class="inline" onsubmit="return confirm('WARNING: Are you sure you want to delete this record?');">
             \\              <button type="submit" class="text-gray-400 hover:text-red-600 text-sm font-medium transition p-2 rounded hover:bg-red-50">
             \\                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"></path></svg>
             \\              </button>
             \\            </form>
             \\          </td>
             \\        </tr>
-        , .{ table, id });
+        );
     }
 
     if (count == 0) {
@@ -179,7 +189,7 @@ pub fn create(ctx: *zfinal.Context) !void {
         try redirect(ctx, "/admin/collections");
         return;
     };
-    if (!util.isValidIdentifier(table)) {
+    if (!util.isValidCollectionName(table)) {
         try redirect(ctx, "/admin/collections");
         return;
     }
@@ -213,7 +223,7 @@ pub fn delete(ctx: *zfinal.Context) !void {
         try redirect(ctx, "/admin/collections");
         return;
     };
-    if (!util.isValidIdentifier(table)) {
+    if (!util.isValidCollectionName(table)) {
         try redirect(ctx, "/admin/collections");
         return;
     }

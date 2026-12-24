@@ -117,13 +117,16 @@ fn scanFrame(buf: []const u8) error{ProtocolError}!?Frame {
             break :blk std.fmt.parseInt(usize, size_tok, 10) catch return error.ProtocolError;
         };
 
-        // 帧长 = 头（含 \n） + payload + 结尾 \r\n
-        const total = nl + 1 + payload_len + 2;
+        // 帧长 = 头（含 \n） + payload + 结尾 \r\n（防整数溢出）
+        const header_len = nl + 1;
+        const after_payload = std.math.add(usize, header_len, payload_len) catch return error.ProtocolError;
+        const total = std.math.add(usize, after_payload, 2) catch return error.ProtocolError;
         if (buf.len < total) return null;
+        if (buf[after_payload] != '\r' or buf[after_payload + 1] != '\n') return error.ProtocolError;
         return .{ .msg = .{
             .subject = subject,
             .reply_to = reply_to,
-            .payload = buf[nl + 1 .. nl + 1 + payload_len],
+            .payload = buf[header_len..after_payload],
             .sid = sid,
             .len = total,
         } };
@@ -220,6 +223,10 @@ pub const NatsClient = struct {
     /// Establish TCP connection, parse server INFO, and send CONNECT frame.
     /// Returns server info parsed from the INFO line.
     pub fn connect(self: *Self) !ServerInfo {
+        if (self.stream) |*old| {
+            old.close(self.io);
+            self.stream = null;
+        }
         const addr = try self.resolveAddress();
         const stream = try addr.connect(self.io, .{ .mode = .stream });
         self.stream = stream;
@@ -270,31 +277,29 @@ pub const NatsClient = struct {
 
         // ── Send CONNECT ──
         var connect_json = std.ArrayList(u8).empty;
-        defer connect_json.deinit(self.allocator);
+        defer {
+            @memset(connect_json.items, 0);
+            connect_json.deinit(self.allocator);
+        }
 
-        // Build JSON using allocPrint + appendSlice (Zig 0.17 no writer() on ArrayList)
-        const open = try std.fmt.allocPrint(self.allocator, "{{\"name\":\"{s}\"", .{self.config.name});
-        defer self.allocator.free(open);
-        try connect_json.appendSlice(self.allocator, open);
-
-        const fixed = try std.fmt.allocPrint(self.allocator, ",\"verbose\":false,\"pedantic\":false,\"lang\":\"zig\",\"version\":\"0.9\"", .{});
-        defer self.allocator.free(fixed);
-        try connect_json.appendSlice(self.allocator, fixed);
+        try connect_json.appendSlice(self.allocator, "{\"name\":\"");
+        try appendJsonEscaped(&connect_json, self.allocator, self.config.name);
+        try connect_json.appendSlice(self.allocator, "\",\"verbose\":false,\"pedantic\":false,\"lang\":\"zig\",\"version\":\"0.9\"");
 
         if (self.config.username) |u| {
-            const user_part = try std.fmt.allocPrint(self.allocator, ",\"user\":\"{s}\"", .{u});
-            defer self.allocator.free(user_part);
-            try connect_json.appendSlice(self.allocator, user_part);
+            try connect_json.appendSlice(self.allocator, ",\"user\":\"");
+            try appendJsonEscaped(&connect_json, self.allocator, u);
+            try connect_json.append(self.allocator, '"');
         }
         if (self.config.password) |p| {
-            const pass_part = try std.fmt.allocPrint(self.allocator, ",\"pass\":\"{s}\"", .{p});
-            defer self.allocator.free(pass_part);
-            try connect_json.appendSlice(self.allocator, pass_part);
+            try connect_json.appendSlice(self.allocator, ",\"pass\":\"");
+            try appendJsonEscaped(&connect_json, self.allocator, p);
+            try connect_json.append(self.allocator, '"');
         }
         if (self.config.token) |t| {
-            const token_part = try std.fmt.allocPrint(self.allocator, ",\"auth_token\":\"{s}\"", .{t});
-            defer self.allocator.free(token_part);
-            try connect_json.appendSlice(self.allocator, token_part);
+            try connect_json.appendSlice(self.allocator, ",\"auth_token\":\"");
+            try appendJsonEscaped(&connect_json, self.allocator, t);
+            try connect_json.append(self.allocator, '"');
         }
         try connect_json.append(self.allocator, '}');
 
@@ -349,8 +354,38 @@ pub const NatsClient = struct {
         try self.publishReply(subject, null, payload);
     }
 
+    fn appendJsonEscaped(out: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+        for (s) |c| {
+            switch (c) {
+                '"' => try out.appendSlice(allocator, "\\\""),
+                '\\' => try out.appendSlice(allocator, "\\\\"),
+                '\n' => try out.appendSlice(allocator, "\\n"),
+                '\r' => try out.appendSlice(allocator, "\\r"),
+                '\t' => try out.appendSlice(allocator, "\\t"),
+                else => {
+                    if (c < 0x20) {
+                        var esc: [6]u8 = undefined;
+                        const slice = try std.fmt.bufPrint(&esc, "\\u{x:0>4}", .{c});
+                        try out.appendSlice(allocator, slice);
+                    } else {
+                        try out.append(allocator, c);
+                    }
+                },
+            }
+        }
+    }
+
+    fn validateProtocolToken(tok: []const u8) !void {
+        if (tok.len == 0) return error.InvalidSubject;
+        for (tok) |c| {
+            if (c <= ' ' or c == 0x7f) return error.InvalidSubject;
+        }
+    }
+
     /// Publish with optional reply subject (for request-reply).
     pub fn publishReply(self: *Self, subject: []const u8, reply_to: ?[]const u8, payload: []const u8) !void {
+        try validateProtocolToken(subject);
+        if (reply_to) |rt| try validateProtocolToken(rt);
         const s = self.stream orelse return error.NotConnected;
         var wbuf: [4096]u8 = undefined;
         var w = s.writer(self.io, &wbuf);
@@ -379,6 +414,8 @@ pub const NatsClient = struct {
 
     /// Subscribe with queue group for load-balanced delivery.
     pub fn subscribeGroup(self: *Self, subject: []const u8, queue_group: ?[]const u8, callback: *const fn (Message) void) !u64 {
+        try validateProtocolToken(subject);
+        if (queue_group) |qg| try validateProtocolToken(qg);
         const s = self.stream orelse return error.NotConnected;
 
         self.sid_counter += 1;
@@ -401,10 +438,14 @@ pub const NatsClient = struct {
 
         const key = try std.fmt.allocPrint(self.allocator, "{d}", .{sid});
         errdefer self.allocator.free(key);
+        const subject_copy = try self.allocator.dupe(u8, subject);
+        errdefer self.allocator.free(subject_copy);
+        const qg_copy = if (queue_group) |qg| try self.allocator.dupe(u8, qg) else null;
+        errdefer if (qg_copy) |q| self.allocator.free(q);
         try self.subscriptions.put(key, .{
             .sid = sid,
-            .subject = try self.allocator.dupe(u8, subject),
-            .queue_group = if (queue_group) |qg| try self.allocator.dupe(u8, qg) else null,
+            .subject = subject_copy,
+            .queue_group = qg_copy,
             .callback = callback,
         });
         return sid;
@@ -444,34 +485,33 @@ pub const NatsClient = struct {
 
         const s = self.stream orelse return error.NotConnected;
 
-        // Generate unique inbox subject
-        var inbox_buf: [64]u8 = undefined;
-        const inbox = try std.fmt.bufPrint(&inbox_buf, "_INBOX.zf{d}", .{nowMillis(self.io)});
-
         // Send SUB for the inbox
         self.sid_counter += 1;
         const req_sid = self.sid_counter;
+
+        // Generate unique inbox subject (timestamp + monotonic sid prevents same-ms collisions)
+        var inbox_buf: [96]u8 = undefined;
+        const inbox = try std.fmt.bufPrint(&inbox_buf, "_INBOX.zf{d}.{d}", .{ nowMillis(self.io), req_sid });
         {
             var wbuf: [256]u8 = undefined;
             var w = s.writer(self.io, &wbuf);
-            var sub_buf: [64]u8 = undefined;
+            var sub_buf: [128]u8 = undefined;
             const sub_str = try std.fmt.bufPrint(&sub_buf, "SUB {s} {d}\r\n", .{ inbox, req_sid });
             try w.interface.writeAll(sub_str);
             try w.interface.flush();
         }
+        defer self.unsubscribeRaw(req_sid) catch {};
 
         // Send PUB with reply-to = inbox
         try self.publishReply(subject, inbox, payload);
 
         const deadline = nowMillis(self.io) + @as(i64, @intCast(timeout_ms));
         var result: ?[]const u8 = null;
+        errdefer if (result) |r| self.allocator.free(r);
 
         while (result == null) {
             const now = nowMillis(self.io);
-            if (now >= deadline) {
-                self.unsubscribeRaw(req_sid) catch {};
-                return error.Timeout;
-            }
+            if (now >= deadline) return error.Timeout;
 
             // 回应可能已经在缓冲区里了；途中别的订阅的消息照常派发。
             _ = try self.pump(.{ .sid = req_sid, .payload = &result });
@@ -480,22 +520,12 @@ pub const NatsClient = struct {
             const rem = deadline - now;
             const timeout: i32 = @intCast(@min(rem, std.math.maxInt(i32)));
             const n = self.fillTimeout(timeout) catch |err| switch (err) {
-                error.Timeout => {
-                    self.unsubscribeRaw(req_sid) catch {};
-                    return error.Timeout;
-                },
-                else => |e| {
-                    self.unsubscribeRaw(req_sid) catch {};
-                    return e;
-                },
+                error.Timeout => return error.Timeout,
+                else => |e| return e,
             };
-            if (n == 0) {
-                self.unsubscribeRaw(req_sid) catch {};
-                return error.ConnectionError;
-            }
+            if (n == 0) return error.ConnectionError;
         }
 
-        self.unsubscribeRaw(req_sid) catch {};
         return result.?;
     }
 
@@ -610,6 +640,9 @@ pub const NatsClient = struct {
         var result = PumpResult{};
         var pos: usize = 0;
         var consumed: usize = 0;
+        // Always consume already-dispatched frames even if a later frame errors,
+        // so callbacks are never invoked twice for the same MSG.
+        defer if (consumed > 0) self.consume(consumed);
 
         loop: while (pos < self.rx.items.len) {
             const frame = (try scanFrame(self.rx.items[pos..])) orelse break;
@@ -651,7 +684,6 @@ pub const NatsClient = struct {
             consumed = pos;
         }
 
-        if (consumed > 0) self.consume(consumed);
         return result;
     }
 
@@ -776,6 +808,11 @@ test "scanFrame reads a MSG frame with reply-to" {
     try std.testing.expectEqualStrings("reply.inbox", frame.msg.reply_to.?);
     try std.testing.expectEqualStrings("abc", frame.msg.payload);
     try std.testing.expectEqual(raw.len, frame.msg.len);
+
+    // Overflowing payload length must return ProtocolError instead of panicking.
+    try std.testing.expectError(error.ProtocolError, scanFrame("MSG foo 1 18446744073709551615\r\n"));
+    // Missing trailing CRLF must return ProtocolError.
+    try std.testing.expectError(error.ProtocolError, scanFrame("MSG foo 1 3\r\nabcXX"));
 }
 
 test "scanFrame reads control lines" {

@@ -513,18 +513,7 @@ fn walkPractice(
         defer allocator.free(full);
         if (ignore.ignores(full)) continue;
 
-        const content = blk: {
-            var f = dir.openFile(zf_shared.io, entry.name, .{}) catch continue;
-            defer f.close(zf_shared.io);
-            const st = f.stat(zf_shared.io) catch continue;
-            const buf = allocator.alloc(u8, @intCast(st.size)) catch continue;
-            const chunks = [_][]u8{buf};
-            _ = f.readStreaming(zf_shared.io, &chunks) catch {
-                allocator.free(buf);
-                continue;
-            };
-            break :blk buf;
-        };
+        const content = dir.readFileAlloc(zf_shared.io, entry.name, allocator, .unlimited) catch continue;
         defer allocator.free(content);
 
         const is_handler = std.mem.indexOf(u8, full, "/handler") != null or std.mem.endsWith(u8, full, "handler.zig");

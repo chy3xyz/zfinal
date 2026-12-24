@@ -147,12 +147,15 @@ pub const MqttPlugin = struct {
     fn writeAll(self: *MqttPlugin, data: []const u8) !void {
         if (self.tls) |*tls| {
             try tls.client.writer.writeAll(data);
+            try tls.client.writer.flush();
+            try tls.stream_writer.interface.flush();
             return;
         }
         const s = try self.requireStream();
         var wbuf: [4096]u8 = undefined;
         var writer = s.writer(io_instance.io, &wbuf);
         try writer.interface.writeAll(data);
+        try writer.interface.flush();
     }
 
     fn readExact(self: *MqttPlugin, buf: []u8) !void {
@@ -166,6 +169,8 @@ pub const MqttPlugin = struct {
     }
 
     fn encodeRemainingLength(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, len: usize) !void {
+        // MQTT 3.1.1 §2.2.3: Remaining Length is at most 4 bytes (268,435,455).
+        if (len > 268_435_455) return error.PacketTooLarge;
         var x = len;
         while (true) {
             var encoded: u8 = @intCast(x % 128);
@@ -177,6 +182,7 @@ pub const MqttPlugin = struct {
     }
 
     fn appendMqttString(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+        if (s.len > std.math.maxInt(u16)) return error.StringTooLong;
         try buf.append(allocator, @intCast(s.len >> 8));
         try buf.append(allocator, @intCast(s.len & 0xFF));
         try buf.appendSlice(allocator, s);
@@ -184,7 +190,10 @@ pub const MqttPlugin = struct {
 
     fn sendConnect(self: *MqttPlugin) !void {
         var vh: std.ArrayList(u8) = .empty;
-        defer vh.deinit(self.allocator);
+        defer {
+            std.crypto.secureZero(u8, vh.items);
+            vh.deinit(self.allocator);
+        }
 
         // Protocol Name "MQTT" + level 4
         try appendMqttString(&vh, self.allocator, "MQTT");
@@ -202,7 +211,10 @@ pub const MqttPlugin = struct {
         if (self.config.password) |p| try appendMqttString(&vh, self.allocator, p);
 
         var packet: std.ArrayList(u8) = .empty;
-        defer packet.deinit(self.allocator);
+        defer {
+            std.crypto.secureZero(u8, packet.items);
+            packet.deinit(self.allocator);
+        }
         try packet.append(self.allocator, 0x10); // CONNECT
         try encodeRemainingLength(&packet, self.allocator, vh.items.len);
         try packet.appendSlice(self.allocator, vh.items);
@@ -259,6 +271,12 @@ test "mqtt: appendMqttString" {
     defer buf.deinit(std.testing.allocator);
     try MqttPlugin.appendMqttString(&buf, std.testing.allocator, "ab");
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0x02, 'a', 'b' }, buf.items);
+
+    // Oversized MQTT string (> 65535) and remaining length (> 268435455) must return errors, not panic.
+    try std.testing.expectError(error.PacketTooLarge, MqttPlugin.encodeRemainingLength(&buf, std.testing.allocator, 268_435_456));
+    const huge = try std.testing.allocator.alloc(u8, 65536);
+    defer std.testing.allocator.free(huge);
+    try std.testing.expectError(error.StringTooLong, MqttPlugin.appendMqttString(&buf, std.testing.allocator, huge));
 }
 
 test "mqtt: use_tls no longer returns TlsNotImplemented before TCP" {

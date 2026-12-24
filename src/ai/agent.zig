@@ -269,17 +269,31 @@ pub const Agent = struct {
             }
 
             const tc_copy = try allocator.alloc(AiProvider.ToolCall, resp.tool_calls.len);
+            var tc_filled: usize = 0;
+            errdefer {
+                for (tc_copy[0..tc_filled]) |tc| {
+                    allocator.free(tc.id);
+                    allocator.free(tc.name);
+                    allocator.free(tc.arguments);
+                }
+                allocator.free(tc_copy);
+            }
             for (resp.tool_calls, 0..) |tc, i| {
-                tc_copy[i] = .{
-                    .id = try allocator.dupe(u8, tc.id),
-                    .name = try allocator.dupe(u8, tc.name),
-                    .arguments = try allocator.dupe(u8, tc.arguments),
-                };
+                const id_c = try allocator.dupe(u8, tc.id);
+                errdefer allocator.free(id_c);
+                const name_c = try allocator.dupe(u8, tc.name);
+                errdefer allocator.free(name_c);
+                const args_c = try allocator.dupe(u8, tc.arguments);
+                tc_copy[i] = .{ .id = id_c, .name = name_c, .arguments = args_c };
+                tc_filled = i + 1;
             }
             try owned_tool_call_slices.append(allocator, tc_copy);
 
             const content_copy = try allocator.dupe(u8, resp.content);
-            try owned_strs.append(allocator, content_copy);
+            {
+                errdefer allocator.free(content_copy);
+                try owned_strs.append(allocator, content_copy);
+            }
             try messages.append(allocator, .{
                 .role = "assistant",
                 .content = content_copy,
@@ -297,9 +311,15 @@ pub const Agent = struct {
                             log.record(.tool_denied, tc.name, "denied", skill_ctx.tenant_id orelse 0, skill_ctx.user_id orelse 0);
                         }
                         const err_s = try allocator.dupe(u8, "{\"error\":\"ToolDenied\"}");
-                        try owned_strs.append(allocator, err_s);
+                        {
+                            errdefer allocator.free(err_s);
+                            try owned_strs.append(allocator, err_s);
+                        }
                         const tid = try allocator.dupe(u8, tc.id);
-                        try owned_strs.append(allocator, tid);
+                        {
+                            errdefer allocator.free(tid);
+                            try owned_strs.append(allocator, tid);
+                        }
                         try messages.append(allocator, .{ .role = "tool", .tool_call_id = tid, .content = err_s });
                         continue;
                     }
@@ -329,22 +349,34 @@ pub const Agent = struct {
                         log.record(.tool_err, tc.name, @errorName(err), skill_ctx.tenant_id orelse 0, skill_ctx.user_id orelse 0);
                     }
                     const err_s = try std.fmt.allocPrint(allocator, "{{\"error\":\"{s}\"}}", .{@errorName(err)});
-                    try owned_strs.append(allocator, err_s);
+                    {
+                        errdefer allocator.free(err_s);
+                        try owned_strs.append(allocator, err_s);
+                    }
                     const tid = try allocator.dupe(u8, tc.id);
-                    try owned_strs.append(allocator, tid);
+                    {
+                        errdefer allocator.free(tid);
+                        try owned_strs.append(allocator, tid);
+                    }
                     try messages.append(allocator, .{ .role = "tool", .tool_call_id = tid, .content = err_s });
                     continue;
                 };
+                defer skill_mod.freeValue(skill_ctx.allocator, result);
 
                 if (self.hooks.on_tool) |cb| cb(self.hooks.ctx, tc.name, true);
                 if (self.audit) |log| {
                     log.record(.tool_ok, tc.name, "", skill_ctx.tenant_id orelse 0, skill_ctx.user_id orelse 0);
                 }
                 const result_s = try std.json.Stringify.valueAlloc(allocator, result, .{});
-                skill_mod.freeValue(allocator, result);
-                try owned_strs.append(allocator, result_s);
+                {
+                    errdefer allocator.free(result_s);
+                    try owned_strs.append(allocator, result_s);
+                }
                 const tid = try allocator.dupe(u8, tc.id);
-                try owned_strs.append(allocator, tid);
+                {
+                    errdefer allocator.free(tid);
+                    try owned_strs.append(allocator, tid);
+                }
                 try messages.append(allocator, .{ .role = "tool", .tool_call_id = tid, .content = result_s });
             }
         }

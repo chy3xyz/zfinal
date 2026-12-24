@@ -2,13 +2,13 @@
 
 **ZFinal 是面向 AI 的 Zig Web 框架**：HTTP 服务、路由、ORM、CSRF、指标、WebSocket 与插件一应俱全；`zf` CLI 输出 JSON manifest 和 `ai-edit-zone` 标记，方便人类与编程智能体按契约交付 CRUD。
 
-受 JFinal 启发。Zig **0.17.1**。MIT。当前版本：**v0.28.16**。
+受 JFinal 启发。Zig **0.17.1**。MIT。当前版本：**v0.28.17**。
 
 <div align="center">
 
 [![Zig](https://img.shields.io/badge/Zig-0.17.1-orange.svg)](https://ziglang.org/)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v0.28.16-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v0.28.17-blue.svg)](CHANGELOG.md)
 [![Tests](https://github.com/chy3xyz/zfinal/actions/workflows/ci.yml/badge.svg)](https://github.com/chy3xyz/zfinal/actions/workflows/ci.yml)
 [![Production](https://img.shields.io/badge/production-9.8%2F10%20contractual-brightgreen.svg)](PRODUCTION_AUDIT.md)
 
@@ -41,7 +41,7 @@ ZFinal 为 **AI 驱动开发** 设计：
 优先钉 **release 源码包**（纯 HTTPS，package hash 与 `git+https` 相同），避开 git smart-HTTP / 代理问题（[#10](https://github.com/chy3xyz/zfinal/issues/10)）：
 
 ```bash
-zig fetch --save https://github.com/chy3xyz/zfinal/releases/download/v0.28.16/zfinal-v0.28.16.tar.gz
+zig fetch --save https://github.com/chy3xyz/zfinal/releases/download/v0.28.17/zfinal-v0.28.17.tar.gz
 ```
 
 `build.zig.zon`：
@@ -49,7 +49,7 @@ zig fetch --save https://github.com/chy3xyz/zfinal/releases/download/v0.28.16/zf
 ```zon
 .dependencies = .{
     .zfinal = .{
-        .url = "https://github.com/chy3xyz/zfinal/releases/download/v0.28.16/zfinal-v0.28.16.tar.gz",
+        .url = "https://github.com/chy3xyz/zfinal/releases/download/v0.28.17/zfinal-v0.28.17.tar.gz",
         .hash = "...",  // `zig fetch` 自动填
     },
 },
@@ -226,4 +226,4 @@ Fork → 分支 → `zig build test && zig build test-zf` → 开 PR。见 [CONT
 
 MIT — [LICENSE](LICENSE)。
 
-ZFinal **v0.28.16** — 面向 AI 的 Zig Web 框架。
+ZFinal **v0.28.17** — 面向 AI 的 Zig Web 框架。

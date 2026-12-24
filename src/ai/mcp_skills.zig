@@ -67,7 +67,7 @@ pub const McpBridge = struct {
     pub fn registerInto(self: *McpBridge, registry: *SkillRegistry, opts: McpImportOpts) !usize {
         const allocator = self.allocator;
         const deadline: ?i64 = if (opts.timeout_ms) |ms|
-            time_util.nowMillis() + @as(i64, @intCast(ms))
+            time_util.nowMillis() +| @as(i64, @intCast(@min(ms, @as(u64, @intCast(std.math.maxInt(i64))))))
         else
             null;
 
@@ -79,37 +79,49 @@ pub const McpBridge = struct {
             if (!allowed(t.name, opts.allowlist)) continue;
 
             const reg_name = try sanitizeToolName(allocator, opts.name_prefix, t.name);
-            errdefer allocator.free(reg_name);
+            defer allocator.free(reg_name);
+
+            const remote_dup = try allocator.dupe(u8, t.name);
+            errdefer allocator.free(remote_dup);
+            const desc_dup = try allocator.dupe(u8, t.description);
+            errdefer allocator.free(desc_dup);
+            const params = try paramsFromSchema(allocator, t.input_schema_json);
+            errdefer {
+                for (params) |p| {
+                    allocator.free(p.name);
+                    allocator.free(p.description);
+                }
+                allocator.free(params);
+            }
 
             const meta = try allocator.create(BridgeMeta);
             errdefer allocator.destroy(meta);
             meta.* = .{
-                .remote_name = try allocator.dupe(u8, t.name),
-                .description = try allocator.dupe(u8, t.description),
-                .params = try paramsFromSchema(allocator, t.input_schema_json),
+                .remote_name = remote_dup,
+                .description = desc_dup,
+                .params = params,
             };
-            errdefer {
-                allocator.free(meta.remote_name);
-                allocator.free(meta.description);
-                for (meta.params) |p| {
-                    allocator.free(p.name);
-                    allocator.free(p.description);
-                }
-                allocator.free(meta.params);
-            }
             try self.metas.append(allocator, meta);
-            errdefer {
-                _ = self.metas.pop();
-            }
+            errdefer _ = self.metas.pop();
 
-            const key_dup = try allocator.dupe(u8, reg_name);
-            self.remote_by_reg.put(key_dup, meta.remote_name) catch |err| {
-                allocator.free(key_dup);
-                return err;
-            };
+            var inserted_new_key: ?[]u8 = null;
+            var prev_remote: ?[]const u8 = null;
+            if (self.remote_by_reg.getPtr(reg_name)) |existing| {
+                prev_remote = existing.*;
+                existing.* = meta.remote_name;
+            } else {
+                const key_dup = try allocator.dupe(u8, reg_name);
+                errdefer allocator.free(key_dup);
+                try self.remote_by_reg.put(key_dup, meta.remote_name);
+                inserted_new_key = key_dup;
+            }
             errdefer {
-                _ = self.remote_by_reg.remove(key_dup);
-                allocator.free(key_dup);
+                if (inserted_new_key) |k| {
+                    _ = self.remote_by_reg.remove(k);
+                    allocator.free(k);
+                } else if (prev_remote) |prev| {
+                    if (self.remote_by_reg.getPtr(reg_name)) |existing| existing.* = prev;
+                }
             }
 
             try registry.register(.{
@@ -119,7 +131,6 @@ pub const McpBridge = struct {
                 .timeout_ms = opts.timeout_ms,
                 .handler = mcpHandler,
             });
-            allocator.free(reg_name); // registry duped the name
             count += 1;
         }
         return count;

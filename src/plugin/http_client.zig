@@ -69,8 +69,12 @@ pub const HttpClient = struct {
             return try self.allocator.dupe(u8, path);
         }
         if (self.base_url.len == 0) return try self.allocator.dupe(u8, path);
-        const needs_slash = self.base_url[self.base_url.len - 1] != '/' and (path.len == 0 or path[0] != '/');
-        if (needs_slash) {
+        const base_ends_slash = self.base_url[self.base_url.len - 1] == '/';
+        const path_starts_slash = path.len > 0 and path[0] == '/';
+        if (base_ends_slash and path_starts_slash) {
+            return try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ self.base_url[0 .. self.base_url.len - 1], path });
+        }
+        if (!base_ends_slash and !path_starts_slash and path.len > 0) {
             return try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.base_url, path });
         }
         return try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ self.base_url, path });
@@ -313,6 +317,7 @@ const ChunkForwarder = struct {
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
         const self: *ChunkForwarder = @alignCast(@fieldParentPtr("writer", w));
         w.end = 0;
+        if (data.len == 0) return 0;
         var written: usize = 0;
         const slice = data[0 .. data.len - 1];
         const pattern = data[data.len - 1];

@@ -2,13 +2,13 @@
 
 **ZFinal is an AI-first Zig web framework**: HTTP server, router, ORM, CSRF, metrics, WebSocket, and plugins, plus a `zf` CLI that emits JSON manifests and `ai-edit-zone` markers so humans and coding agents can ship CRUD without grepping the tree.
 
-Inspired by JFinal. Zig **0.17.1**. MIT. Current release: **v0.28.16**.
+Inspired by JFinal. Zig **0.17.1**. MIT. Current release: **v0.28.17**.
 
 <div align="center">
 
 [![Zig](https://img.shields.io/badge/Zig-0.17.1-orange.svg)](https://ziglang.org/)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v0.28.16-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v0.28.17-blue.svg)](CHANGELOG.md)
 [![Tests](https://github.com/chy3xyz/zfinal/actions/workflows/ci.yml/badge.svg)](https://github.com/chy3xyz/zfinal/actions/workflows/ci.yml)
 [![Drivers](https://img.shields.io/badge/drivers-SQLite%20%C2%B7%20PostgreSQL%20%C2%B7%20MySQL-blue.svg)](doc/database.md)
 [![Production](https://img.shields.io/badge/production-9.8%2F10%20contractual-brightgreen.svg)](PRODUCTION_AUDIT.md)
@@ -43,7 +43,7 @@ ZFinal is designed for **AI-driven development**:
 Pin the **release source tarball** (plain HTTPS; same package hash as `git+https`). This avoids Zig package-manager issues with git smart-HTTP / HTTPS proxies ([#10](https://github.com/chy3xyz/zfinal/issues/10)):
 
 ```bash
-zig fetch --save https://github.com/chy3xyz/zfinal/releases/download/v0.28.16/zfinal-v0.28.16.tar.gz
+zig fetch --save https://github.com/chy3xyz/zfinal/releases/download/v0.28.17/zfinal-v0.28.17.tar.gz
 ```
 
 `build.zig.zon`:
@@ -51,7 +51,7 @@ zig fetch --save https://github.com/chy3xyz/zfinal/releases/download/v0.28.16/zf
 ```zon
 .dependencies = .{
     .zfinal = .{
-        .url = "https://github.com/chy3xyz/zfinal/releases/download/v0.28.16/zfinal-v0.28.16.tar.gz",
+        .url = "https://github.com/chy3xyz/zfinal/releases/download/v0.28.17/zfinal-v0.28.17.tar.gz",
         .hash = "...",  // filled by `zig fetch`
     },
 },
@@ -236,4 +236,4 @@ Fork, branch, run `zig build test && zig build test-zf`, open a PR. Guidelines: 
 
 MIT — [LICENSE](LICENSE).
 
-ZFinal **v0.28.16** — AI-first Zig web framework.
+ZFinal **v0.28.17** — AI-first Zig web framework.

@@ -90,7 +90,9 @@ fn enqueueFromHttpBody(allocator: std.mem.Allocator, pending: *std.ArrayList([]u
 
     // Bare JSON object / array
     if (trimmed[0] == '{' or trimmed[0] == '[') {
-        try pending.append(allocator, try allocator.dupe(u8, trimmed));
+        const dup = try allocator.dupe(u8, trimmed);
+        errdefer allocator.free(dup);
+        try pending.append(allocator, dup);
         return;
     }
 
@@ -106,7 +108,9 @@ fn enqueueFromHttpBody(allocator: std.mem.Allocator, pending: *std.ArrayList([]u
             if (data_buf.items.len > 0) {
                 const payload = std.mem.trim(u8, data_buf.items, " \t");
                 if (payload.len > 0 and !std.mem.eql(u8, payload, "[DONE]")) {
-                    try pending.append(allocator, try allocator.dupe(u8, payload));
+                    const dup = try allocator.dupe(u8, payload);
+                    errdefer allocator.free(dup);
+                    try pending.append(allocator, dup);
                 }
                 data_buf.clearRetainingCapacity();
             }
@@ -122,7 +126,9 @@ fn enqueueFromHttpBody(allocator: std.mem.Allocator, pending: *std.ArrayList([]u
     if (data_buf.items.len > 0) {
         const payload = std.mem.trim(u8, data_buf.items, " \t");
         if (payload.len > 0 and !std.mem.eql(u8, payload, "[DONE]")) {
-            try pending.append(allocator, try allocator.dupe(u8, payload));
+            const dup = try allocator.dupe(u8, payload);
+            errdefer allocator.free(dup);
+            try pending.append(allocator, dup);
         }
     }
 }

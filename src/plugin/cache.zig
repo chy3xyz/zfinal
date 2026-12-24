@@ -1,4 +1,5 @@
 const std = @import("std");
+const io_instance = @import("../io_instance.zig");
 const Plugin = @import("plugin.zig").Plugin;
 const TimeKit = @import("../kit/time_kit.zig").TimeKit;
 const RedisClient = @import("redis.zig").RedisClient;
@@ -82,6 +83,7 @@ pub const CachePlugin = struct {
             },
             .redis => {
                 var client = try RedisClient.init(allocator, config.redis_host, config.redis_port);
+                errdefer client.deinit();
                 try client.connect();
                 plugin.redis_client = client;
             },
@@ -109,10 +111,16 @@ pub const CachePlugin = struct {
     pub fn get(self: *Self, key: []const u8) ?[]const u8 {
         switch (self.backend) {
             .memory => {
+                self.mutex.lockUncancelable(io_instance.io);
+                defer self.mutex.unlock(io_instance.io);
                 if (self.memory_cache) |*cache| {
                     if (cache.get(key)) |entry| {
                         if (entry.isExpired()) {
-                            self.delete(key) catch {};
+                            if (cache.fetchRemove(key)) |kv| {
+                                self.allocator.free(kv.key);
+                                var val = kv.value;
+                                val.deinit();
+                            }
                             return null;
                         }
                         return entry.value;
@@ -136,24 +144,30 @@ pub const CachePlugin = struct {
     pub fn set(self: *Self, key: []const u8, value: []const u8, ttl: ?u64) !void {
         switch (self.backend) {
             .memory => {
+                self.mutex.lockUncancelable(io_instance.io);
+                defer self.mutex.unlock(io_instance.io);
                 if (self.memory_cache) |*cache| {
-                    // Remove old value
-                    if (cache.fetchRemove(key)) |kv| {
-                        self.allocator.free(kv.key);
-                        var val = kv.value;
-                        val.deinit();
-                    }
+                    const expires_at = if (ttl) |t|
+                        TimeKit.now() +| @as(i64, @intCast(@min(t, @as(u64, std.math.maxInt(i64)))))
+                    else
+                        null;
 
-                    const expires_at = if (ttl) |t| TimeKit.now() + @as(i64, @intCast(t)) else null;
-
+                    const val_copy = try self.allocator.dupe(u8, value);
+                    errdefer self.allocator.free(val_copy);
                     const entry = CacheEntry{
-                        .value = try self.allocator.dupe(u8, value),
+                        .value = val_copy,
                         .expires_at = expires_at,
                         .allocator = self.allocator,
                     };
 
-                    const key_copy = try self.allocator.dupe(u8, key);
-                    try cache.put(key_copy, entry);
+                    if (cache.getPtr(key)) |existing| {
+                        existing.deinit();
+                        existing.* = entry;
+                    } else {
+                        const key_copy = try self.allocator.dupe(u8, key);
+                        errdefer self.allocator.free(key_copy);
+                        try cache.put(key_copy, entry);
+                    }
                 }
             },
             .redis => {
@@ -169,6 +183,8 @@ pub const CachePlugin = struct {
     pub fn delete(self: *Self, key: []const u8) !void {
         switch (self.backend) {
             .memory => {
+                self.mutex.lockUncancelable(io_instance.io);
+                defer self.mutex.unlock(io_instance.io);
                 if (self.memory_cache) |*cache| {
                     if (cache.fetchRemove(key)) |kv| {
                         self.allocator.free(kv.key);
@@ -189,6 +205,8 @@ pub const CachePlugin = struct {
     pub fn clear(self: *Self) !void {
         switch (self.backend) {
             .memory => {
+                self.mutex.lockUncancelable(io_instance.io);
+                defer self.mutex.unlock(io_instance.io);
                 if (self.memory_cache) |*cache| {
                     var it = cache.iterator();
                     while (it.next()) |entry| {
@@ -207,9 +225,11 @@ pub const CachePlugin = struct {
     }
 
     /// Get cache size (memory only, returns 0 for Redis)
-    pub fn size(self: *const Self) usize {
+    pub fn size(self: *Self) usize {
         switch (self.backend) {
             .memory => {
+                self.mutex.lockUncancelable(io_instance.io);
+                defer self.mutex.unlock(io_instance.io);
                 if (self.memory_cache) |cache| {
                     return cache.count();
                 }
@@ -227,17 +247,16 @@ pub const CachePlugin = struct {
         return false;
     }
 
+    const plugin_vtable = Plugin.VTable{
+        .start = startImpl,
+        .stop = stopImpl,
+    };
+
     // Plugin interface implementation
     pub fn asPlugin(self: *Self) !Plugin {
-        const vtable = try self.allocator.create(Plugin.VTable);
-        vtable.* = .{
-            .start = startImpl,
-            .stop = stopImpl,
-        };
-
         return Plugin{
             .name = self.name,
-            .vtable = vtable,
+            .vtable = &plugin_vtable,
             .context = self,
         };
     }
@@ -282,4 +301,7 @@ test "cache plugin ttl" {
 
     // Should succeed immediately
     try std.testing.expect(cache.get("key1") != null);
+    // asPlugin must not leak a heap-allocated VTable.
+    const p = try cache.asPlugin();
+    try std.testing.expectEqualStrings("cache", p.name);
 }

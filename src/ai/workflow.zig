@@ -563,7 +563,18 @@ pub const Workflow = struct {
                     const count = end - wave;
                     const states = try allocator.alloc(*DagState, count);
                     defer allocator.free(states);
+                    var created: usize = 0;
+                    var awaited = false;
                     var group = std.Io.Group.init;
+                    defer {
+                        if (!awaited and created > 0) group.await(io) catch {};
+                        for (states[0..created]) |st| {
+                            if (st.outcome) |o| {
+                                if (o.output.len > 0) allocator.free(o.output);
+                            }
+                            allocator.destroy(st);
+                        }
+                    }
                     for (ready.items[wave..end], 0..) |idx, k| {
                         const st = try allocator.create(DagState);
                         st.* = .{
@@ -574,12 +585,15 @@ pub const Workflow = struct {
                             .index = idx,
                         };
                         states[k] = st;
+                        created = k + 1;
                         group.async(io, dagTask, .{st});
                     }
+                    awaited = true;
                     try group.await(io);
 
                     for (states) |st| {
                         if (st.outcome) |o| {
+                            st.outcome = null; // Ownership transfers to appendCompleted (which frees on err).
                             try self.appendCompleted(result, allocator, st.step, o);
                             try completed.put(st.step.name, {});
                             remaining -= 1;
@@ -596,7 +610,6 @@ pub const Workflow = struct {
                             result.status = .failed;
                         }
                     }
-                    for (states) |st| allocator.destroy(st);
                     if (result.status != .completed) return;
                 }
             }
@@ -693,12 +706,17 @@ pub const Workflow = struct {
         outcome: StepOutcome,
     ) !void {
         if (self.metrics) |m| m.completed_steps += 1;
+        var output_owned = true;
+        errdefer if (output_owned and outcome.output.len > 0) allocator.free(outcome.output);
+        const name_copy = try allocator.dupe(u8, step.name);
+        errdefer if (output_owned) allocator.free(name_copy);
         const rec = StepRecord{
-            .name = try allocator.dupe(u8, step.name),
+            .name = name_copy,
             .status = if (outcome.pending_human) .pending_human else .completed,
             .output = outcome.output,
         };
         try result.steps.append(allocator, rec);
+        output_owned = false; // Now owned by `result.steps`.
         try self.persistJournal(rec);
     }
 
@@ -710,15 +728,21 @@ pub const Workflow = struct {
         last_err: anyerror,
     ) !void {
         if (self.metrics) |m| m.failed_steps += 1;
+        var owned = true;
+        const name_copy = try allocator.dupe(u8, step.name);
+        errdefer if (owned) allocator.free(name_copy);
+        const err_copy: ?[]const u8 = if (last_err != error.Unknown)
+            try allocator.dupe(u8, @errorName(last_err))
+        else
+            null;
+        errdefer if (owned) if (err_copy) |ec| allocator.free(ec);
         const rec = StepRecord{
-            .name = try allocator.dupe(u8, step.name),
+            .name = name_copy,
             .status = .failed,
-            .error_message = if (last_err != error.Unknown)
-                try allocator.dupe(u8, @errorName(last_err))
-            else
-                null,
+            .error_message = err_copy,
         };
         try result.steps.append(allocator, rec);
+        owned = false;
         try self.persistJournal(rec);
     }
 

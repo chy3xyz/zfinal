@@ -6,14 +6,15 @@ const Table = @import("codegen").Table;
 
 /// MySQL DSN: mysql://user:pass@host:port/dbname
 pub const Dsn = struct {
-    user: []const u8 = "root",
+    user: []const u8 = "",
     password: []const u8 = "",
-    host: []const u8 = "localhost",
+    host: []const u8 = "",
     port: u16 = 3306,
     dbname: []const u8 = "",
 
     pub fn parse(allocator: std.mem.Allocator, url: []const u8) !Dsn {
         var dsn = Dsn{};
+        errdefer dsn.deinit(allocator);
         var rest = url;
 
         if (std.mem.startsWith(u8, rest, "mysql://")) {
@@ -48,14 +49,18 @@ pub const Dsn = struct {
             dsn.dbname = try allocator.dupe(u8, rest);
         }
 
+        if (dsn.user.len == 0) dsn.user = try allocator.dupe(u8, "root");
+        if (dsn.host.len == 0) dsn.host = try allocator.dupe(u8, "localhost");
+
         return dsn;
     }
 
     pub fn deinit(self: *Dsn, allocator: std.mem.Allocator) void {
-        if (self.user.len > 0 and !std.mem.eql(u8, self.user, "root")) allocator.free(self.user);
+        if (self.user.len > 0) allocator.free(self.user);
         if (self.password.len > 0) allocator.free(self.password);
-        if (self.host.len > 0 and !std.mem.eql(u8, self.host, "localhost")) allocator.free(self.host);
+        if (self.host.len > 0) allocator.free(self.host);
         if (self.dbname.len > 0) allocator.free(self.dbname);
+        self.* = .{};
     }
 };
 
@@ -98,52 +103,83 @@ pub fn extractFromDb(allocator: std.mem.Allocator, dsn: Dsn) !std.ArrayList(Tabl
     defer c.mysql_free_result(table_res);
 
     var tables = std.ArrayList(Table).empty;
+    errdefer {
+        for (tables.items) |*t| t.deinit();
+        tables.deinit(allocator);
+    }
     const n_tables = c.mysql_num_rows(table_res);
 
     for (0..@intCast(n_tables)) |_| {
-        const row = c.mysql_fetch_row(table_res);
-        const table_name_raw = row.?[0];
+        const row = c.mysql_fetch_row(table_res) orelse break;
+        const table_name_raw = row[0] orelse continue;
         const table_name = try allocator.dupe(u8, std.mem.span(table_name_raw));
+        errdefer allocator.free(table_name);
         const pascal_name = try toPascalCase(allocator, table_name);
+        errdefer allocator.free(pascal_name);
 
-        // DESCRIBE table
-        const desc_sql = try std.fmt.allocPrint(allocator, "DESCRIBE `{s}`", .{table_name});
+        // DESCRIBE table (escape backticks)
+        var escaped = std.ArrayList(u8).empty;
+        defer escaped.deinit(allocator);
+        for (table_name) |ch| {
+            if (ch == '`') try escaped.append(allocator, '`');
+            try escaped.append(allocator, ch);
+        }
+        const desc_sql = try std.fmt.allocPrint(allocator, "DESCRIBE `{s}`", .{escaped.items});
         defer allocator.free(desc_sql);
         const desc_z = try allocator.allocSentinel(u8, desc_sql.len, 0);
         @memcpy(desc_z, desc_sql);
         defer allocator.free(desc_z);
 
-        if (c.mysql_query(&conn, desc_z.ptr) != 0) continue;
+        if (c.mysql_query(&conn, desc_z.ptr) != 0) {
+            allocator.free(pascal_name);
+            allocator.free(table_name);
+            continue;
+        }
 
-        const col_res = c.mysql_store_result(&conn) orelse continue;
+        const col_res = c.mysql_store_result(&conn) orelse {
+            allocator.free(pascal_name);
+            allocator.free(table_name);
+            continue;
+        };
         defer c.mysql_free_result(col_res);
 
         var columns = std.ArrayList(Column).empty;
+        errdefer {
+            for (columns.items) |*col| {
+                allocator.free(col.name);
+                allocator.free(col.sql_type);
+                if (col.default_value) |dv| allocator.free(dv);
+            }
+            columns.deinit(allocator);
+        }
         const n_cols = c.mysql_num_rows(col_res);
 
         for (0..@intCast(n_cols)) |_| {
             const col_row = c.mysql_fetch_row(col_res);
             if (col_row == null) continue;
             const fields = col_row.?;
+            if (fields[0] == null or fields[1] == null) continue;
 
             const col_name = try allocator.dupe(u8, std.mem.span(fields[0]));
+            errdefer allocator.free(col_name);
             const col_type_raw = std.mem.span(fields[1]);
-            const null_ok = std.mem.eql(u8, std.mem.span(fields[2]), "YES");
-            const key = std.mem.span(fields[3]);
+            const null_ok = if (fields[2]) |f| std.mem.eql(u8, std.mem.span(f), "YES") else true;
+            const key = if (fields[3]) |f| std.mem.span(f) else "";
             const default_raw = fields[4];
-            const extra = std.mem.span(fields[5]);
+            const extra = if (fields[5]) |f| std.mem.span(f) else "";
 
             const is_pk = std.mem.eql(u8, key, "PRI");
             const is_autoinc = std.mem.indexOf(u8, extra, "auto_increment") != null;
 
-            // Map MySQL type to Zig type label
-            const zig_type = mapMyType(allocator, col_type_raw) catch "[]const u8";
-            defer allocator.free(zig_type);
+            // Map MySQL type to SQL type label owned by Column (freed by Table.deinit)
+            const zig_type = try mapMyType(allocator, col_type_raw);
+            errdefer allocator.free(zig_type);
 
             const default_val: ?[]const u8 = if (default_raw != null)
                 try allocator.dupe(u8, std.mem.span(default_raw))
             else
                 null;
+            errdefer if (default_val) |dv| allocator.free(dv);
 
             try columns.append(allocator, .{
                 .name = col_name,
@@ -177,8 +213,8 @@ fn mapMyType(allocator: std.mem.Allocator, mysql_type: []const u8) ![]const u8 {
 
     if (std.mem.eql(u8, base, "int") or std.mem.eql(u8, base, "mediumint")) return allocator.dupe(u8, "INTEGER");
     if (std.mem.eql(u8, base, "bigint")) return allocator.dupe(u8, "BIGINT");
+    if (std.mem.eql(u8, base, "tinyint") and std.mem.indexOf(u8, lower, "(1)") != null) return allocator.dupe(u8, "TINYINT(1)");
     if (std.mem.eql(u8, base, "smallint") or std.mem.eql(u8, base, "tinyint")) return allocator.dupe(u8, "SMALLINT");
-    if (std.mem.eql(u8, base, "tinyint(1)") or (std.mem.eql(u8, base, "tinyint") and std.mem.indexOf(u8, lower, "(1)") != null)) return allocator.dupe(u8, "TINYINT(1)");
     if (std.mem.eql(u8, base, "float")) return allocator.dupe(u8, "REAL");
     if (std.mem.eql(u8, base, "double")) return allocator.dupe(u8, "DOUBLE");
     if (std.mem.eql(u8, base, "decimal") or std.mem.eql(u8, base, "numeric")) return allocator.dupe(u8, "DECIMAL(10,2)");

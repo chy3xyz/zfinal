@@ -1283,8 +1283,8 @@ pub fn generateHandler(allocator: std.mem.Allocator, schema: *const Schema) ![]u
             try w.print("    const {s} = try ctx.getParaToLong(\"{s}\") orelse {{\n", .{ lb_ident, try zigStr(na, lb) });
             try w.print("        try ctx.renderJson(.{{ .ok = false, .error_msg = \"Missing {s}\" }});\n", .{try zigStr(na, lb)});
             try w.writeAll("        return;\n    };\n");
-            try w.writeAll("    const page: usize = @intCast(try ctx.getParaToLongDefault(\"page\", 1));\n");
-            try w.writeAll("    const size: usize = @intCast(try ctx.getParaToLongDefault(\"size\", 0)); // 0 = all\n");
+            try w.writeAll("    const page: usize = @intCast(@max(try ctx.getParaToLongDefault(\"page\", 1), 1));\n");
+            try w.writeAll("    const size: usize = @intCast(@max(try ctx.getParaToLongDefault(\"size\", 0), 0)); // 0 = all\n");
             try w.print("    const pageresult = svc.{s}({s}, page, size) catch |err| {{\n", .{ en.list_fn, lb_ident });
             try w.writeAll("        try ctx.renderJson(.{ .ok = false, .error_msg = @errorName(err) });\n");
             try w.writeAll("        return;\n    };\n");

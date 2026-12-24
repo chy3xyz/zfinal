@@ -145,10 +145,13 @@ pub const Trigger = struct {
         expr: []const u8,
         input: []const u8,
     ) !void {
+        const input_copy = try self.allocator.dupe(u8, input);
+        errdefer self.allocator.free(input_copy);
         const c = try self.allocator.create(CronCtx);
         errdefer self.allocator.destroy(c);
-        c.* = .{ .trigger = self, .input = try self.allocator.dupe(u8, input) };
+        c.* = .{ .trigger = self, .input = input_copy };
         try self.cron_ctxs.append(self.allocator, c);
+        errdefer _ = self.cron_ctxs.pop();
         try cron.scheduleWith(name, expr, cronTask, c);
     }
 };
@@ -225,4 +228,20 @@ test "trigger fireIdempotent skips duplicate keys" {
     try std.testing.expect(dup.duplicate);
     try std.testing.expectEqual(@as(usize, 1), T.calls);
     try std.testing.expectEqual(@as(usize, 1), trigger.duplicates);
+}
+
+test "trigger registerCron invalid expression cleans up without double-free" {
+    const allocator = std.testing.allocator;
+    const T = struct {
+        fn run(_: std.mem.Allocator, _: *SkillContext, _: []const u8, out: *TriggerResult) anyerror!void {
+            out.ok = true;
+        }
+    };
+    var cron = CronPlugin.init(allocator);
+    defer cron.deinit();
+    const ctx = SkillContext{ .allocator = allocator };
+    var trigger = Trigger.init(allocator, std.testing.io, T.run, ctx);
+    defer trigger.deinit();
+    try std.testing.expectError(error.InvalidCronExpression, trigger.registerCron(&cron, "bad", "not a cron", "payload"));
+    try std.testing.expectEqual(@as(usize, 0), trigger.cron_ctxs.items.len);
 }

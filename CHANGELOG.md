@@ -2,6 +2,33 @@
 
 <!-- New changes land here; on release, move them under a new `## [x.y.z]` section. -->
 
+## [0.28.17] - 2026-12-24
+
+### Fixed — full-repo bug / security audit (12 rounds)
+
+Security and memory-safety fixes across the framework core, AI runtime, codegen CLI, and examples. Regression tests added alongside each fix.
+
+- **Command injection / TLS**: `src/aichat/client.zig` & `service.zig` no longer shell out via `sh -c`; `curl` is invoked with argv directly (no `-k` TLS bypass, no shared `/tmp` request file race).
+- **ReDoS / stack overflow**: `src/kit/regex_kit.zig` wildcard matcher is now iterative O(N·M).
+- **Deadlock**: `src/core/oneshot.zig` `against()` — two separate `defer`s ran `join()` before `requestShutdown()` (LIFO), so the worker never exited; now one `defer` block calls `requestShutdown()` first, then `join()`.
+- **Keep-alive**: `src/core/keepalive_safety.zig` no longer skips draining an unread body on partial reads.
+- **Protocol / DoS**: `src/plugin/robustmq.zig` varint shift overflow, assignment/bootstrap bounds checks, re-subscribe UAF and OOM double-free.
+- **Static files**: `src/core/static_admin.zig` ETag buffer sized correctly; `@fieldParentPtr` handler fix.
+- **AI runtime**: `src/ai/hierarchy.zig` `max_parallel == 0` infinite loop; `run_audit`, `provider_registry`, `sla`, `key_pool`, `memory_skills`, `business` data races, negative `intCast`, OOM leaks, JSON escaping.
+- **Plugins**: `src/plugin/{cache,config_client,did,task_scheduler,circuit_breaker}.zig` lock discipline, vtable lifetime, OOM/TTL overflow, signature verification with exact hex lengths.
+- **Validation**: `src/validator/validator.zig`, `src/plugin/bean_validator.zig` duplicate-field leak.
+- **Kit**: `array_kit.reverse` empty slice underflow; `format_kit.formatNumber` negative sign placement; `number_kit`/`format_kit` float formatting for Zig 0.17; `random_kit.randomInt` `maxInt` overflow; `time_kit` negative timestamps; `sys_kit.setEnv` OOB; `str_kit.replace` empty pattern infinite loop; `path_kit.getExt` dotted directories; `tls_kit.loadBundle` buffer aliasing; Zig 0.17 `std.Io` migrations in `file_kit`/`sys_kit`.
+- **Codegen / list handlers**: generated `page`/`size`/`limit` parameters are clamped before `@intCast` (remote `?page=-1` panic DoS fixed in `tools/zf/codegen.zig`, `zent_codegen.zig`, `examples/zent-shop`, `examples/zfsaas`).
+- **`zf` CLI**: marketplace install rejects path traversal (`market_util.isSafeRelativePath`); catalog JSON reads are type-checked; libpq conninfo values are quoted/escaped; use-after-free in `csql_pg.zig` / `csql_my.zig` column type ownership; MySQL `tinyint(1)` mapping; `zf bench` now actually runs `concurrency` workers in parallel, fixes status-code histogram offset, and supports `https://`; `zf fixture` JSON output is valid JSON; `zf crud:sql` NUL-termination of C strings.
+- **Build**: `zig build install-zf -Denable-pg=true -Denable-mysql=true` links on macOS Homebrew (`linkOptionalDbDrivers` for `zf`); `tools/zf/c_mysql.h` includes `<mysql/mysql.h>`.
+- **PocketBase example**: record API / admin controllers refuse internal `_`-prefixed and `sqlite_*` tables (previously exposed `_admins` / `_api_tokens`); HTML and JSON output escaped (Stored XSS / JSON injection); `page`/`per_page` clamped; create returns `201`.
+- **SaaS kit example**: `resetPassword` revokes outstanding refresh tokens; Stripe webhook signature check is constant-time and accepts multiple `v1=` signatures; `signUp`/`signIn` `errdefer` cleanup.
+
+### Tests
+
+- `zig build test -Ddriver_pg=true -Ddriver_mysql=true` green (SQLite / PostgreSQL / MySQL drivers).
+- `zig build gate` green: fmt, version sync, unit tests, `test-zfsaas`, `test-zent-shop`, `smoke-zent-shop` 14/14, `test-zf`, ReleaseSafe, `zf check --prod`, `zf routes --check`.
+
 ## [0.28.16] - 2026-12-03
 
 ### Fixed — Release publish no longer blocked by macOS runner starvation

@@ -45,12 +45,22 @@ pub const BeanValidator = struct {
     /// Snapshot errors into an owned slice (caller frees fields via `freeErrors`).
     pub fn getErrors(self: *BeanValidator) ![]FieldError {
         var list: std.ArrayList(FieldError) = .empty;
-        errdefer list.deinit(self.allocator);
+        errdefer {
+            for (list.items) |item| {
+                self.allocator.free(item.field);
+                self.allocator.free(item.message);
+            }
+            list.deinit(self.allocator);
+        }
         var it = self.inner.errors.iterator();
         while (it.next()) |e| {
+            const field_dup = try self.allocator.dupe(u8, e.key_ptr.*);
+            errdefer self.allocator.free(field_dup);
+            const msg_dup = try self.allocator.dupe(u8, e.value_ptr.*);
+            errdefer self.allocator.free(msg_dup);
             try list.append(self.allocator, .{
-                .field = try self.allocator.dupe(u8, e.key_ptr.*),
-                .message = try self.allocator.dupe(u8, e.value_ptr.*),
+                .field = field_dup,
+                .message = msg_dup,
             });
         }
         return try list.toOwnedSlice(self.allocator);

@@ -14,10 +14,26 @@ const WebSocket = @import("../websocket/websocket.zig").WebSocket;
 const WebSocketManager = @import("../websocket/manager.zig").WebSocketManager;
 const ws_handshake = @import("../websocket/handshake.zig");
 const IpExt = @import("../ext/ext_util.zig").IpExt;
+const reactor_mod = @import("reactor.zig");
+const Reactor = reactor_mod.Reactor;
+
+/// HTTP I/O concurrency model for `Server`.
+/// - `threaded`: 1 OS thread per active connection via `std.Io.Group.concurrent`
+///   (bounded by `thread_count` / `max_connections`; returns 503 when saturated
+///   instead of hijacking `acceptLoop`).
+/// - `reactor`: sharded `kqueue` (macOS/BSD) / `epoll` (Linux) event loop with
+///   `O(cpu_count)` shard threads, optional blocking worker pool, and seamless
+///   handoff for WebSocket / SSE / chunked / oversized bodies.
+pub const IoMode = enum {
+    threaded,
+    reactor,
+};
 
 pub const ServerConfig = struct {
     host: []const u8 = "0.0.0.0",
     port: u16 = 8080,
+    /// In `.threaded` mode: max concurrent connection fibers (`0` = bounded by
+    /// `max_connections`). Never falls back to eager execution on `acceptLoop`.
     thread_count: u32 = 0,
     max_connections: usize = 10000,
     max_requests_per_conn: usize = 100,
@@ -27,8 +43,7 @@ pub const ServerConfig = struct {
     drain_timeout_ms: u64 = 30_000,
     /// Per-request handler deadline (ms) on `Context` (`isExpired`).
     /// Idle / header reads use absolute sockread deadlines below — do **not**
-    /// spawn a second Io fiber per connection for that (it consumed
-    /// `async_limit` slots). 0 disables. Default 30s.
+    /// spawn a second Io fiber per connection for that. 0 disables. Default 30s.
     request_timeout_ms: u64 = 30_000,
     /// Absolute wall-clock deadline (ms) to finish `receiveHead` on the first
     /// request of a connection (Lighting `read_header_timeout`). Defends
@@ -70,6 +85,21 @@ pub const ServerConfig = struct {
     /// Per-connection `receiveHead` / body read buffer size. Lighting uses
     /// 8–16 KiB; larger buffers cut syscall chatter on pipelined/keep-alive.
     conn_read_buffer_bytes: usize = 8192,
+    /// Underlying HTTP I/O model: `.threaded` (default) or `.reactor`
+    /// (sharded `kqueue`/`epoll` event loop for high-concurrency keep-alive).
+    io_mode: IoMode = .threaded,
+    /// Number of reactor shard threads when `io_mode == .reactor`.
+    /// `0` = auto (`@min(@max(cpu_count, 1), 8)`).
+    reactor_shards: usize = 0,
+    /// Fixed-size worker pool for offloading blocking handlers (DB / zent / RPC)
+    /// when `io_mode == .reactor`. `0` = execute inline on shard thread.
+    reactor_worker_threads: usize = 0,
+    /// Optional bounded worker queue cap (`0` = unbounded; `> 0` sheds overflow
+    /// with HTTP 503 + `reactor_worker_rejected_total`).
+    reactor_worker_queue_cap: usize = 0,
+    /// Max request body bytes buffered inline in `.reactor` mode before handing
+    /// the connection off to a dedicated blocking fiber. Default 1 MiB.
+    reactor_max_inline_body: usize = 1024 * 1024,
 };
 
 /// Error set for server operations. Wrapped to fit Group.async std.Io.Cancelable!void constraint.
@@ -94,6 +124,13 @@ const ErrorHandle = struct {
     }
 };
 
+const conn_shard_count: usize = 16;
+
+const ConnShard = struct {
+    mutex: std.Io.Mutex = .init,
+    map: std.AutoArrayHashMapUnmanaged(std.posix.socket_t, std.Io.net.Stream) = .empty,
+};
+
 pub const Server = struct {
     allocator: std.mem.Allocator,
     router: *Router,
@@ -106,17 +143,21 @@ pub const Server = struct {
     /// requests matching a route take over the TCP connection after 101.
     ws_manager: ?*WebSocketManager = null,
     active_conns: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    /// Reactor diagnostics counters (0 in `.threaded` mode).
+    reactor_handoffs_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    reactor_worker_rejected_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     err_handle: ErrorHandle = .{},
     /// Listener socket, stored so a shutdown watchdog can close it to unblock accept().
     listener: std.Io.net.Server = undefined,
     listener_closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    /// The connections currently being served.
-    ///
-    /// The drain path needs them: a WebSocket never ends on its own, so
-    /// the shutdown has to interrupt the connections instead of waiting
-    /// for them to finish.
-    conns: std.ArrayList(std.Io.net.Stream) = .empty,
-    conns_mutex: std.Io.Mutex = .init,
+    /// Active runtime Io + Group during `start()` — used by Reactor handoff to
+    /// spawn dedicated blocking fibers for WS / SSE / chunked / large bodies.
+    runtime_io: ?std.Io = null,
+    runtime_group: ?*std.Io.Group = null,
+    /// Sharded registry of long-lived connections currently being served
+    /// (keep-alive HTTP in `.threaded` mode, WebSocket / handoff streams).
+    /// 16 shards + O(1) swap-remove avoids global `conns_mutex` contention.
+    conn_shards: [conn_shard_count]ConnShard = @splat(.{}),
     /// Set once the connections were interrupted, so a connection that
     /// arrives during the shutdown is interrupted as well.
     conns_interrupted: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -125,34 +166,34 @@ pub const Server = struct {
         return .{ .allocator = allocator, .router = router, .config = config };
     }
 
+    fn connShard(self: *Server, handle: std.posix.socket_t) *ConnShard {
+        const idx: usize = @as(usize, @intCast(@max(handle, 0))) & (conn_shard_count - 1);
+        return &self.conn_shards[idx];
+    }
+
     /// Remember a connection so the shutdown path can interrupt it.
     ///
-    /// Only long-lived sockets need this list (keep-alive HTTP, WebSocket).
-    /// Under `force_connection_close` short HTTP requests must **not** take
-    /// the global `conns_mutex` twice per request — that lock dominated
-    /// close-mode RPS (~15–18k vs ~22–25k baseline) under c=64.
+    /// Only long-lived sockets need this registry (keep-alive HTTP, WebSocket).
+    /// Under `force_connection_close` short HTTP requests skip registration.
     fn registerConn(self: *Server, io: std.Io, conn: std.Io.net.Stream) void {
-        self.conns_mutex.lockUncancelable(io);
-        defer self.conns_mutex.unlock(io);
-        if (self.conns_interrupted.load(.monotonic)) {
+        const shard = self.connShard(conn.socket.handle);
+        shard.mutex.lockUncancelable(io);
+        defer shard.mutex.unlock(io);
+        if (self.conns_interrupted.load(.acquire)) {
             // The shutdown already went through: this connection must not
             // be allowed to start a long-lived session.
             conn.shutdown(io, .both) catch {};
             return;
         }
-        self.conns.append(self.allocator, conn) catch {};
+        shard.map.put(self.allocator, conn.socket.handle, conn) catch {};
     }
 
-    /// Forget a connection that is no longer served.
+    /// Forget a connection that is no longer served (O(1) swap-remove).
     fn unregisterConn(self: *Server, io: std.Io, conn: std.Io.net.Stream) void {
-        self.conns_mutex.lockUncancelable(io);
-        defer self.conns_mutex.unlock(io);
-        for (self.conns.items, 0..) |known, i| {
-            if (known.socket.handle == conn.socket.handle) {
-                _ = self.conns.swapRemove(i);
-                return;
-            }
-        }
+        const shard = self.connShard(conn.socket.handle);
+        shard.mutex.lockUncancelable(io);
+        defer shard.mutex.unlock(io);
+        _ = shard.map.swapRemove(conn.socket.handle);
     }
 
     /// Interrupt every connection that is still being served.
@@ -161,11 +202,13 @@ pub const Server = struct {
     /// and closing the descriptor from another task would leave that read
     /// hanging on a descriptor that may already be reused.
     fn interruptConnections(self: *Server, io: std.Io) void {
-        self.conns_interrupted.store(true, .monotonic);
-        self.conns_mutex.lockUncancelable(io);
-        defer self.conns_mutex.unlock(io);
-        for (self.conns.items) |conn| {
-            conn.shutdown(io, .both) catch {};
+        self.conns_interrupted.store(true, .release);
+        for (&self.conn_shards) |*shard| {
+            shard.mutex.lockUncancelable(io);
+            defer shard.mutex.unlock(io);
+            for (shard.map.values()) |conn| {
+                conn.shutdown(io, .both) catch {};
+            }
         }
     }
 
@@ -174,32 +217,107 @@ pub const Server = struct {
     /// The router, the websocket manager and the application state belong to
     /// the caller — they are not touched here.
     pub fn deinit(self: *Server) void {
-        self.conns.deinit(self.allocator);
-        self.conns = .empty;
+        for (&self.conn_shards) |*shard| {
+            shard.map.deinit(self.allocator);
+            shard.map = .empty;
+        }
+    }
+
+    /// Execute one complete HTTP/1.1 request buffered by the sharded Reactor
+    /// using ZFinal's standard `std.http.Server` + `Context` + `Router` path.
+    /// Returns true if the connection may remain open for keep-alive.
+    pub fn dispatchReactorRequest(
+        self: *Server,
+        req_bytes: []const u8,
+        peer_addr: ?std.Io.net.IpAddress,
+        force_close: bool,
+        out_buf: *std.ArrayList(u8),
+    ) bool {
+        var in_reader = std.Io.Reader.fixed(req_bytes);
+        var out_alloc = std.Io.Writer.Allocating.fromArrayList(self.allocator, out_buf);
+        defer out_buf.* = out_alloc.toArrayList();
+
+        var http_srv = http.Server.init(&in_reader, &out_alloc.writer);
+        var request = http_srv.receiveHead() catch {
+            const bad_req = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request";
+            out_alloc.writer.writeAll(bad_req) catch {};
+            return false;
+        };
+
+        if (force_close) {
+            request.head.keep_alive = false;
+        }
+        dispatch(&request, self, peer_addr) catch return false;
+        if (out_alloc.written().len == 0) return false;
+
+        if (force_close or self.config.force_connection_close) return false;
+        if (request.head.version != .@"HTTP/1.1") return false;
+        return request.head.keep_alive;
+    }
+
+    /// Hand off a socket detached from a Reactor shard (WebSocket, SSE,
+    /// chunked, `Expect:`, or body larger than `reactor_max_inline_body`) to a
+    /// dedicated blocking fiber. Assumes `active_conns` already includes this
+    /// connection; on spawn failure decrements `active_conns` and closes `conn`.
+    pub fn dispatchReactorHandoff(self: *Server, conn: std.Io.net.Stream, prefetched: ?[]u8) void {
+        const io = self.runtime_io orelse {
+            if (prefetched) |p| self.allocator.free(p);
+            _ = std.c.close(conn.socket.handle);
+            _ = self.active_conns.fetchSub(1, .monotonic);
+            return;
+        };
+        const group = self.runtime_group orelse {
+            if (prefetched) |p| self.allocator.free(p);
+            _ = self.active_conns.fetchSub(1, .monotonic);
+            conn.close(io);
+            return;
+        };
+
+        group.concurrent(io, handleConnHandoff, .{ io, conn, self, prefetched }) catch {
+            if (prefetched) |p| self.allocator.free(p);
+            send503AndClose(io, conn);
+            _ = self.active_conns.fetchSub(1, .monotonic);
+        };
     }
 
     /// Start the server. Blocks until shutdown or fatal error.
     pub fn start(self: *Server) !void {
-        const tc: u32 = if (self.config.thread_count == 0)
-            @intCast(try std.Thread.getCpuCount())
-        else
-            self.config.thread_count;
+        const use_reactor = self.config.io_mode == .reactor and reactor_mod.supported;
+        if (self.config.io_mode == .reactor and !reactor_mod.supported) {
+            getLog().warn("Server configured with io_mode=.reactor on unsupported OS; falling back to .threaded", .{});
+        }
 
-        getLog().infoFmt("Server starting on http://{s}:{d} (threads={d})", .{ self.config.host, self.config.port, tc });
+        const conn_limit: usize = if (self.config.thread_count == 0)
+            self.config.max_connections
+        else
+            @as(usize, self.config.thread_count);
+        const concurrent_limit = std.Io.Limit.limited(@max(conn_limit, 4) + 2);
+
+        getLog().infoFmt(
+            "Server starting on http://{s}:{d} (io_mode={s}, max_connections={d})",
+            .{ self.config.host, self.config.port, if (use_reactor) "reactor" else "threaded", self.config.max_connections },
+        );
 
         var threaded = std.Io.Threaded.init(self.allocator, .{
-            .async_limit = if (self.config.thread_count == 0) null else std.Io.Limit.limited(self.config.thread_count),
+            .stack_size = 2 * 1024 * 1024,
+            .concurrent_limit = concurrent_limit,
         });
         defer threaded.deinit();
         const io = threaded.io();
 
         var group = std.Io.Group.init;
+        self.runtime_io = io;
+        self.runtime_group = &group;
+        defer {
+            self.runtime_io = null;
+            self.runtime_group = null;
+        }
 
         const addr = try std.Io.net.IpAddress.parseIp4(self.config.host, self.config.port);
 
-        // Spawn accept loop via Group.async. The wrapper satisfies std.Io.Cancelable!void.
-        // Real errors are caught and stored in self.err_handle.
-        group.async(io, acceptLoop, .{ io, self, addr, &group });
+        // Spawn accept loop via Group.concurrent so it never shares async_limit
+        // or falls back to eager execution.
+        try group.concurrent(io, acceptLoop, .{ io, self, addr, &group, use_reactor });
 
         // Block until all fibers complete (server shutdown or fatal error).
         // threaded.deinit() at defer above handles I/O cleanup.
@@ -210,11 +328,29 @@ pub const Server = struct {
     }
 };
 
+/// Enable `TCP_NODELAY` and `SO_KEEPALIVE` via raw `std.c.setsockopt`.
+/// Avoids `std.posix.setsockopt` because Zig 0.17 treats EINVAL (which can
+/// occur during macOS accept churn) as `unreachable`.
+fn tuneSocket(conn: std.Io.net.Stream) void {
+    const fd = conn.socket.handle;
+    const one: c_int = 1;
+    _ = std.c.setsockopt(fd, std.c.IPPROTO.TCP, std.c.TCP.NODELAY, &one, @sizeOf(c_int));
+    _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.KEEPALIVE, &one, @sizeOf(c_int));
+}
+
+fn send503AndClose(io: std.Io, conn: std.Io.net.Stream) void {
+    const body = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 19\r\nConnection: close\r\n\r\nService Unavailable";
+    // Best-effort single non-blocking send so a zero-window client under load
+    // can never stall `acceptLoop`.
+    _ = std.c.send(conn.socket.handle, body.ptr, body.len, std.posix.MSG.NOSIGNAL | std.posix.MSG.DONTWAIT);
+    conn.close(io);
+}
+
 // ============================================================
 // Inner business logic — returns full ServerError!void
 // ============================================================
 
-fn acceptLoopImpl(io: std.Io, server: *Server, addr: std.Io.net.IpAddress, group: *std.Io.Group) !void {
+fn acceptLoopImpl(io: std.Io, server: *Server, addr: std.Io.net.IpAddress, group: *std.Io.Group, use_reactor: bool) !void {
     var listener = try addr.listen(io, .{ .reuse_address = true });
     server.listener = listener;
     defer {
@@ -228,11 +364,27 @@ fn acceptLoopImpl(io: std.Io, server: *Server, addr: std.Io.net.IpAddress, group
         }
     }
 
+    var reactor: ?*Reactor = null;
+    if (use_reactor) {
+        reactor = try Reactor.init(server.allocator, io, server, .{
+            .shards = server.config.reactor_shards,
+            .worker_threads = server.config.reactor_worker_threads,
+            .worker_queue_cap = server.config.reactor_worker_queue_cap,
+            .max_inline_body = server.config.reactor_max_inline_body,
+        });
+    }
+    defer {
+        if (reactor) |r| {
+            r.stopAndDeinit();
+            reactor = null;
+        }
+    }
+
     getLog().infoFmt("Server listening on http://{s}:{d}", .{ server.config.host, server.config.port });
 
     // Watchdog: once a shutdown signal is received, close the listener socket
     // so the blocking accept() returns immediately with SocketNotListening.
-    group.async(io, shutdownWatcher, .{ io, server });
+    try group.concurrent(io, shutdownWatcher, .{ io, server });
 
     var backoff: u64 = 1;
     while (!shutdown.isShuttingDown()) {
@@ -255,20 +407,29 @@ fn acceptLoopImpl(io: std.Io, server: *Server, addr: std.Io.net.IpAddress, group
 
         const current = server.active_conns.load(.monotonic);
         if (current >= server.config.max_connections) {
-            const body = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 19\r\nConnection: close\r\n\r\nService Unavailable";
-            var wbuf: [256]u8 = undefined;
-            var writer = conn.writer(io, &wbuf);
-            _ = writer.interface.writeAll(body) catch |err| {
-                getLog().debugFmt("Failed to write 503 response: {t}", .{err});
-            };
-            conn.close(io);
+            send503AndClose(io, conn);
             continue;
         }
 
-        group.async(io, handleConn, .{ io, conn, server });
+        tuneSocket(conn);
+
+        if (reactor) |r| {
+            _ = server.active_conns.fetchAdd(1, .monotonic);
+            r.dispatch(conn) catch {
+                _ = server.active_conns.fetchSub(1, .monotonic);
+                send503AndClose(io, conn);
+            };
+        } else {
+            // Group.concurrent never falls back to eager execution on acceptLoop;
+            // hitting concurrent_limit cleanly sheds load with 503.
+            group.concurrent(io, handleConn, .{ io, conn, server }) catch {
+                send503AndClose(io, conn);
+            };
+        }
     }
     // Graceful shutdown: drain pending connections with a hard deadline.
     getLog().info("Shutting down server...", .{});
+    if (reactor) |r| r.beginDrain();
     const drain_deadline_ms = server.config.drain_timeout_ms;
     var waited_ms: u64 = 0;
     while (server.active_conns.load(.monotonic) > 0) {
@@ -277,6 +438,12 @@ fn acceptLoopImpl(io: std.Io, server: *Server, addr: std.Io.net.IpAddress, group
                 "Drain timeout ({d}ms) reached with {d} active connection(s); interrupting them",
                 .{ drain_deadline_ms, server.active_conns.load(.monotonic) },
             );
+            // Stop reactor shards first so any remaining reactor sockets close,
+            // then interrupt long-lived threaded / handoff connections (WS/SSE).
+            if (reactor) |r| {
+                r.stopAndDeinit();
+                reactor = null;
+            }
             // The connections are not going to end on their own — a
             // WebSocket never does. Interrupt them instead of cancelling
             // the task group: this loop runs *inside* that group, and
@@ -298,28 +465,39 @@ fn acceptLoopImpl(io: std.Io, server: *Server, addr: std.Io.net.IpAddress, group
         io.sleep(std.Io.Duration.fromMilliseconds(100), .awake) catch break;
         waited_ms += 100;
     }
+    if (reactor) |r| {
+        r.stopAndDeinit();
+        reactor = null;
+    }
     if (server.active_conns.load(.monotonic) == 0) {
         getLog().info("All connections drained.", .{});
     }
 }
 
 /// Handler fiber — manages keep-alive request loop for one connection.
-///
-/// One Io task per connection (no per-conn watchdog fiber). With
-/// `async_limit == thread_count`, a second fiber per conn halved capacity
-/// and left slots stuck in `receiveHead` after keep-alive responses —
-/// sequential curls died after ~3–4 OK replies (HTTP 000 / idle wait).
 fn handleConn(io: std.Io, conn: std.Io.net.Stream, server: *Server) std.Io.Cancelable!void {
     defer _ = server.active_conns.fetchSub(1, .monotonic);
     _ = server.active_conns.fetchAdd(1, .monotonic);
     if (server.metrics) |m| m.recordConnection();
+    serveConnLoop(io, conn, server, null);
+}
 
+/// Handoff fiber — takes over a connection detached from a Reactor shard
+/// (WebSocket / SSE / chunked / large body). `active_conns` was already
+/// incremented when the socket entered the Reactor.
+fn handleConnHandoff(io: std.Io, conn: std.Io.net.Stream, server: *Server, prefetched: ?[]u8) std.Io.Cancelable!void {
+    defer _ = server.active_conns.fetchSub(1, .monotonic);
+    defer if (prefetched) |p| server.allocator.free(p);
+    serveConnLoop(io, conn, server, prefetched);
+}
+
+fn serveConnLoop(io: std.Io, conn: std.Io.net.Stream, server: *Server, prefetched: ?[]const u8) void {
     // Track for `interruptConnections` only when the socket can outlive a
     // single short request. Close-mode HTTP relies on absolute read/write
     // deadlines + `active_conns` drain; WebSocket is registered lazily below.
     var shutdown_tracked = false;
     defer if (shutdown_tracked) server.unregisterConn(io, conn);
-    if (!server.config.force_connection_close) {
+    if (!server.config.force_connection_close or prefetched != null) {
         server.registerConn(io, conn);
         shutdown_tracked = true;
     }
@@ -334,12 +512,30 @@ fn handleConn(io: std.Io, conn: std.Io.net.Stream, server: *Server) std.Io.Cance
         if (!ws_took_over) conn.close(io);
     }
 
-    // Cap stack buffers: Zig forbids runtime-sized stack arrays. Config can
-    // raise the logical size later via a heap path; 8 KiB matches Lighting.
-    var read_buf: [8192]u8 = undefined;
+    // Cap stack buffers: Zig forbids runtime-sized stack arrays. When Reactor
+    // hands off more prefetched bytes than the stack buffer, allocate a fitted
+    // read buffer for this connection.
+    var read_stack_buf: [8192]u8 = undefined;
     var write_buf: [8192]u8 = undefined;
-    const read_slice = read_buf[0..@min(read_buf.len, server.config.conn_read_buffer_bytes)];
+    const min_read_len = @min(read_stack_buf.len, server.config.conn_read_buffer_bytes);
+    const prefetch_len = if (prefetched) |p| p.len else 0;
+    var heap_read_buf: ?[]u8 = null;
+    defer if (heap_read_buf) |hb| server.allocator.free(hb);
+
+    const read_slice: []u8 = if (prefetch_len > read_stack_buf.len) blk: {
+        const hb = server.allocator.alloc(u8, prefetch_len + 4096) catch return;
+        heap_read_buf = hb;
+        break :blk hb;
+    } else if (prefetch_len > min_read_len)
+        read_stack_buf[0..]
+    else
+        read_stack_buf[0..min_read_len];
+
     var reader = sockread.TimedIoReader.init(conn, read_slice, server.config.read_timeout_ms);
+    if (prefetched) |p| {
+        @memcpy(read_slice[0..p.len], p);
+        reader.interface.end = p.len;
+    }
     var writer = TimedWriter.init(conn, io, &write_buf, server.config.write_timeout_ms);
     var http_srv = http.Server.init(&reader.interface, &writer.interface);
     var req_count: usize = 0;
@@ -382,6 +578,9 @@ fn handleConn(io: std.Io, conn: std.Io.net.Stream, server: *Server) std.Io.Cance
         }) {
             ws_took_over = true;
             break;
+        }
+        if ((req_count + 1) >= server.config.max_requests_per_conn or shutdown.isShuttingDown()) {
+            request.head.keep_alive = false;
         }
         dispatch(&request, server, peer_addr) catch break;
         if (server.config.force_connection_close) break;
@@ -441,7 +640,9 @@ fn tryWebSocketUpgrade(
     ws.read_timeout_ms = @intCast(@min(server.config.read_timeout_ms, std.math.maxInt(i32)));
     // Snapshot the handshake target so handlers can read query params
     // (e.g. `ws.queryParam("room_id")`) — the request Context is gone by now.
-    ws.handshake_target = try server.allocator.dupe(u8, safe_target);
+    const target_copy = try server.allocator.dupe(u8, safe_target);
+    errdefer server.allocator.free(target_copy);
+    ws.handshake_target = target_copy;
     try mgr.addConnection(ws);
     defer {
         // Drop the list reference, then the handler's creation reference. The
@@ -628,8 +829,8 @@ fn dispatch(request: *http.Server.Request, server: *Server, peer_addr: ?std.Io.n
 // Group.async wrappers — constrain return type to std.Io.Cancelable!void
 // ============================================================
 
-fn acceptLoop(io: std.Io, server: *Server, addr: std.Io.net.IpAddress, group: *std.Io.Group) std.Io.Cancelable!void {
-    acceptLoopImpl(io, server, addr, group) catch |e| {
+fn acceptLoop(io: std.Io, server: *Server, addr: std.Io.net.IpAddress, group: *std.Io.Group, use_reactor: bool) std.Io.Cancelable!void {
+    acceptLoopImpl(io, server, addr, group, use_reactor) catch |e| {
         getLog().errFmt("Server fatal error: {}", .{e});
         server.err_handle.set();
         // Stop the server the way a signal does: ask for the shutdown and

@@ -59,10 +59,16 @@ pub const KeywordRetriever = struct {
     }
 
     pub fn add(self: *KeywordRetriever, id: []const u8, text: []const u8, source: []const u8) !void {
+        const id_c = try self.allocator.dupe(u8, id);
+        errdefer self.allocator.free(id_c);
+        const text_c = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(text_c);
+        const src_c: []const u8 = if (source.len > 0) try self.allocator.dupe(u8, source) else "";
+        errdefer if (src_c.len > 0) self.allocator.free(src_c);
         try self.docs.append(self.allocator, .{
-            .id = try self.allocator.dupe(u8, id),
-            .text = try self.allocator.dupe(u8, text),
-            .source = if (source.len > 0) try self.allocator.dupe(u8, source) else "",
+            .id = id_c,
+            .text = text_c,
+            .source = src_c,
         });
     }
 
@@ -75,16 +81,30 @@ pub const KeywordRetriever = struct {
     }
 
     fn retrieveImpl(ptr: *anyopaque, allocator: std.mem.Allocator, query: []const u8, top_k: usize) anyerror![]RetrievedChunk {
+        if (top_k == 0) return try allocator.alloc(RetrievedChunk, 0);
         const self: *KeywordRetriever = @ptrCast(@alignCast(ptr));
         var scored: std.ArrayList(RetrievedChunk) = .empty;
-        defer scored.deinit(allocator);
+        errdefer {
+            for (scored.items) |c| {
+                if (c.id.len > 0) allocator.free(c.id);
+                if (c.text.len > 0) allocator.free(c.text);
+                if (c.source.len > 0) allocator.free(c.source);
+            }
+            scored.deinit(allocator);
+        }
 
         for (self.docs.items) |d| {
             if (!containsIgnoreCase(d.text, query) and !containsIgnoreCase(d.id, query)) continue;
+            const id_c = try allocator.dupe(u8, d.id);
+            errdefer allocator.free(id_c);
+            const text_c = try allocator.dupe(u8, d.text);
+            errdefer allocator.free(text_c);
+            const src_c: []const u8 = if (d.source.len > 0) try allocator.dupe(u8, d.source) else "";
+            errdefer if (src_c.len > 0) allocator.free(src_c);
             try scored.append(allocator, .{
-                .id = try allocator.dupe(u8, d.id),
-                .text = try allocator.dupe(u8, d.text),
-                .source = if (d.source.len > 0) try allocator.dupe(u8, d.source) else "",
+                .id = id_c,
+                .text = text_c,
+                .source = src_c,
                 .score = 1.0,
             });
             if (scored.items.len >= top_k) break;
@@ -124,6 +144,10 @@ test "KeywordRetriever retrieve and format" {
     try kr.add("2", "Refund policy is 14 days", "policy");
 
     const r = kr.asRetriever();
+    const zero = try r.retrieve(a, "order", 0);
+    defer r.free(a, zero);
+    try std.testing.expectEqual(@as(usize, 0), zero.len);
+
     const chunks = try r.retrieve(a, "order", 5);
     defer r.free(a, chunks);
     try std.testing.expectEqual(@as(usize, 1), chunks.len);

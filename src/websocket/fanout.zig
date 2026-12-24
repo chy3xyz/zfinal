@@ -38,10 +38,13 @@ pub const WsFanout = struct {
         ctx: ?*anyopaque,
     ) !*Self {
         const self = try allocator.create(Self);
+        errdefer allocator.destroy(self);
+        const topic_copy = try allocator.dupe(u8, topic);
+        errdefer allocator.free(topic_copy);
         self.* = .{
             .allocator = allocator,
             .mailbox = mailbox,
-            .topic = try allocator.dupe(u8, topic),
+            .topic = topic_copy,
             .on_message = on_message,
             .ctx = ctx,
         };
@@ -89,7 +92,7 @@ pub const WsFanout = struct {
             };
             defer {
                 var m = msg;
-                m.deinit(self.allocator);
+                m.deinit(self.mailbox.allocator);
             }
             self.on_message(self.ctx, msg.data);
         }

@@ -127,7 +127,8 @@ pub fn createCacheInterceptorWithOptions(cfg: *const CacheInterceptorConfig) zfi
                 const path = if (std.mem.indexOfScalar(u8, target, '?')) |q| target[0..q] else target;
                 var key_buf: [512]u8 = undefined;
                 const key = std.fmt.bufPrint(&key_buf, "{s}GET:{s}", .{ c.key_prefix, path }) catch return true;
-                if (c.cache.get(key)) |hit| {
+                if (try c.cache.getDupe(ctx.allocator, key)) |hit| {
+                    defer ctx.allocator.free(hit);
                     try ctx.setHeader("X-Cache", "HIT");
                     try ctx.renderText(hit);
                     return false;

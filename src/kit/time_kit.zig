@@ -18,7 +18,8 @@ pub const TimeKit = struct {
 
     /// 格式化时间戳为字符串（ISO 8601）
     pub fn format(allocator: std.mem.Allocator, timestamp: i64) ![]const u8 {
-        const epoch_seconds = std.time.epoch.EpochSeconds{ .secs = @intCast(timestamp) };
+        const secs: u64 = if (timestamp < 0) 0 else @intCast(timestamp);
+        const epoch_seconds = std.time.epoch.EpochSeconds{ .secs = secs };
         const day_seconds = epoch_seconds.getDaySeconds();
         const year_day = epoch_seconds.getEpochDay().calculateYearDay();
         const month_day = year_day.calculateMonthDay();
@@ -36,7 +37,8 @@ pub const TimeKit = struct {
     /// 睡眠（毫秒）
     pub fn sleep(millis: u64) void {
         const io_instance = @import("../io_instance.zig");
-        std.Io.sleep(io_instance.io, std.Io.Duration.fromMilliseconds(millis), .awake) catch {};
+        const ms_i64: i64 = @intCast(@min(millis, @as(u64, std.math.maxInt(i64))));
+        std.Io.sleep(io_instance.io, std.Io.Duration.fromMilliseconds(ms_i64), .awake) catch {};
     }
 
     // === Date utilities (merged from DateKit) ===
@@ -85,7 +87,8 @@ pub const TimeKit = struct {
     }
 
     pub fn fromTimestamp(timestamp: i64) Date {
-        const es = std.time.epoch.EpochSeconds{ .secs = @intCast(timestamp) };
+        const secs: u64 = if (timestamp < 0) 0 else @intCast(timestamp);
+        const es = std.time.epoch.EpochSeconds{ .secs = secs };
         const ds = es.getDaySeconds();
         const yd = es.getEpochDay().calculateYearDay();
         const md = yd.calculateMonthDay();
@@ -118,6 +121,11 @@ test "TimeKit format" {
     defer allocator.free(formatted);
 
     try std.testing.expect(std.mem.startsWith(u8, formatted, "2021-01-01"));
+
+    const neg = try TimeKit.format(allocator, -10);
+    defer allocator.free(neg);
+    try std.testing.expectEqualStrings("1970-01-01T00:00:00Z", neg);
+    try std.testing.expectEqual(@as(u16, 1970), TimeKit.fromTimestamp(-10).year);
 }
 
 test "TimeKit isLeapYear" {

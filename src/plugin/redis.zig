@@ -34,6 +34,7 @@ pub const RedisClient = struct {
 
     /// Connect to Redis server via TCP, then PING within `connect_timeout_ms`.
     pub fn connect(self: *Self) !void {
+        self.disconnect();
         const address = try std.Io.net.IpAddress.parseIp4(self.host, self.port);
         self.stream = try address.connect(io_instance.io, .{ .mode = .stream });
         errdefer self.disconnect();
@@ -52,6 +53,10 @@ pub const RedisClient = struct {
         const io = io_instance.io;
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
+        self.closeStreamLocked(io);
+    }
+
+    fn closeStreamLocked(self: *Self, io: std.Io) void {
         if (self.stream) |s| {
             s.close(io);
             self.stream = null;
@@ -95,12 +100,32 @@ pub const RedisClient = struct {
         }
         var wbuf: [4096]u8 = undefined;
         var writer = s.writer(io_instance.io, &wbuf);
-        try writer.interface.writeAll(req.items);
+        writer.interface.writeAll(req.items) catch |err| {
+            self.closeStreamLocked(io);
+            return err;
+        };
         // `writeAll` only fills the 4 KiB buffer; commands are far smaller than
         // that, so without an explicit flush the request never hits the socket
         // and the read below waits for a reply that was never requested.
-        try writer.interface.flush();
-        return self.readResponseDeadline(deadline);
+        writer.interface.flush() catch |err| {
+            self.closeStreamLocked(io);
+            return err;
+        };
+        return self.readResponseDeadline(deadline) catch |err| {
+            // Desync protection: if a read timed out or hit a framing/size error,
+            // unread bytes remain on the TCP stream. Close so the next command
+            // never reads a stale reply belonging to this command.
+            switch (err) {
+                error.Timeout,
+                error.ConnectionClosed,
+                error.IncompleteResponse,
+                error.ResponseTooLarge,
+                error.InvalidResp,
+                => self.closeStreamLocked(io),
+                else => {},
+            }
+            return err;
+        };
     }
 
     /// Read and parse a RESP response, looping until a complete value arrives.
@@ -135,8 +160,8 @@ pub const RedisClient = struct {
                 return error.IncompleteResponse;
             }
 
-            const take_n = @min(n, self.max_response_bytes - accum.items.len);
-            try accum.appendSlice(self.allocator, rbuf[0..take_n]);
+            if (n > self.max_response_bytes - accum.items.len) return error.ResponseTooLarge;
+            try accum.appendSlice(self.allocator, rbuf[0..n]);
 
             const parsed = parseResp(self.allocator, accum.items) catch |err| switch (err) {
                 error.NeedMoreData => continue,
@@ -169,13 +194,18 @@ pub const RedisClient = struct {
             '$' => { // Bulk String: $5\r\nhello\r\n  or  $-1\r\n (nil)
                 const end = std.mem.indexOf(u8, data, "\r\n") orelse return error.NeedMoreData;
                 const len_str = data[1..end];
-                const len = try std.fmt.parseInt(i64, len_str, 10);
+                const len = std.fmt.parseInt(i64, len_str, 10) catch return error.InvalidResp;
                 if (len < 0) return null; // nil bulk string
+                // Redis protocol hard limit for a single bulk string is 512 MiB.
+                if (len > 512 * 1024 * 1024) return error.ResponseTooLarge;
                 const val_start = end + 2;
                 const val_len: usize = @intCast(len);
+                const payload_end = std.math.add(usize, val_start, val_len) catch return error.InvalidResp;
+                const total_needed = std.math.add(usize, payload_end, 2) catch return error.InvalidResp;
                 // Need payload + trailing \r\n
-                if (data.len < val_start + val_len + 2) return error.NeedMoreData;
-                return try allocator.dupe(u8, data[val_start .. val_start + val_len]);
+                if (data.len < total_needed) return error.NeedMoreData;
+                if (data[payload_end] != '\r' or data[payload_end + 1] != '\n') return error.InvalidResp;
+                return try allocator.dupe(u8, data[val_start..payload_end]);
             },
             '*' => { // Array: *N\r\n... — wait for at least the header line
                 _ = std.mem.indexOf(u8, data, "\r\n") orelse return error.NeedMoreData;
@@ -246,7 +276,8 @@ pub const RedisClient = struct {
     /// SUBSCRIBE channel. Enters pub/sub mode; subsequent reads
     /// will receive messages on subscribed channels.
     pub fn subscribe(self: *Self, channel: []const u8) !void {
-        _ = try self.command(&.{ "SUBSCRIBE", channel });
+        const result = try self.command(&.{ "SUBSCRIBE", channel });
+        if (result) |r| self.allocator.free(r);
     }
 
     /// EXPIRE key seconds.
@@ -284,6 +315,7 @@ pub const RedisCache = struct {
 
     pub fn init(allocator: std.mem.Allocator, host: []const u8, port: u16) !RedisCache {
         var client = try RedisClient.init(allocator, host, port);
+        errdefer client.deinit();
         try client.connect();
         return .{ .client = client };
     }
@@ -343,4 +375,11 @@ test "redis: parseResp nil bulk" {
     const a = std.testing.allocator;
     const v = try RedisClient.parseResp(a, "$-1\r\n");
     try std.testing.expect(v == null);
+}
+
+test "redis: parseResp rejects overflowing bulk length instead of panicking" {
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.ResponseTooLarge, RedisClient.parseResp(a, "$9223372036854775807\r\n"));
+    try std.testing.expectError(error.InvalidResp, RedisClient.parseResp(a, "$abc\r\n"));
+    try std.testing.expectError(error.InvalidResp, RedisClient.parseResp(a, "$3\r\nabcXX"));
 }

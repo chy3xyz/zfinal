@@ -47,12 +47,14 @@ pub fn readSomeTimeout(stream: std.Io.net.Stream, buf: []u8, timeout_ms: i32) !u
 }
 
 fn tryRecvDontWait(fd: std.posix.socket_t, buf: []u8) ?usize {
-    const rc = std.posix.system.recv(fd, buf.ptr, buf.len, std.posix.MSG.DONTWAIT);
-    switch (std.posix.errno(rc)) {
-        .SUCCESS => return @intCast(rc),
-        .AGAIN => return null,
-        .INTR => return tryRecvDontWait(fd, buf),
-        else => return null,
+    while (true) {
+        const rc = std.posix.system.recv(fd, buf.ptr, buf.len, std.posix.MSG.DONTWAIT);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => return @intCast(rc),
+            .AGAIN => return null,
+            .INTR => continue,
+            else => return null,
+        }
     }
 }
 

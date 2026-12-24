@@ -7,11 +7,34 @@ const SqlParam = @import("../sql_param.zig").SqlParam;
 
 const c = @import("c_sqlite3");
 
-/// SQLite database driver with prepared statement support
+// On ARM64, Zig 0.17 rejects casting `-1` (SQLITE_TRANSIENT) to a 4-byte-aligned
+// C function pointer. Passing the destructor sentinel as `usize` matches the C
+// ABI GPR register while letting SQLite copy transient text/blob buffers.
+extern "c" fn sqlite3_bind_text(stmt: ?*c.sqlite3_stmt, idx: c_int, val: [*]const u8, len: c_int, destructor: usize) c_int;
+extern "c" fn sqlite3_bind_blob(stmt: ?*c.sqlite3_stmt, idx: c_int, val: *const anyopaque, len: c_int, destructor: usize) c_int;
+const SQLITE_DESTRUCTOR_STATIC: usize = 0;
+const SQLITE_DESTRUCTOR_TRANSIENT: usize = std.math.maxInt(usize);
+
+/// SQLite database driver with prepared statement support and per-connection
+/// bounded LRU prepared-statement cache.
 pub const SQLiteDB = struct {
     db: ?*c.sqlite3,
     allocator: std.mem.Allocator,
     last_changes: i32 = 0,
+    stmt_cache: std.StringHashMapUnmanaged(StmtCacheEntry) = .empty,
+    stmt_cache_cap: usize = 64,
+    stmt_use_tick: u64 = 0,
+
+    const StmtCacheEntry = struct {
+        sql: []u8,
+        stmt: *c.sqlite3_stmt,
+        use_tick: u64,
+    };
+
+    const AcquiredStmt = struct {
+        stmt: *c.sqlite3_stmt,
+        cached: bool,
+    };
 
     /// Open SQLite database
     pub fn open(allocator: std.mem.Allocator, config: DBConfig) !SQLiteDB {
@@ -25,12 +48,10 @@ pub const SQLiteDB = struct {
             std.mem.startsWith(u8, config.database, "file::memory:");
 
         var path_buf: [512]u8 = undefined;
-        const path = if (is_memory)
-            try std.fmt.bufPrint(&path_buf, "file::memory:?cache=shared", .{})
+        const path_z = if (is_memory)
+            try std.fmt.bufPrintSentinel(&path_buf, "file::memory:?cache=shared", .{}, 0)
         else
-            try std.fmt.bufPrint(&path_buf, "{s}", .{config.database});
-        path_buf[path.len] = 0;
-        const path_z: [:0]const u8 = path_buf[0..path.len :0];
+            try std.fmt.bufPrintSentinel(&path_buf, "{s}", .{config.database}, 0);
 
         const rc = c.sqlite3_open_v2(path_z.ptr, &db, c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE | c.SQLITE_OPEN_FULLMUTEX | c.SQLITE_OPEN_URI, null);
         if (rc != c.SQLITE_OK) {
@@ -48,6 +69,10 @@ pub const SQLiteDB = struct {
             // WAL lets file-backed pool readers/writers on separate
             // connections overlap instead of serializing. No-op for :memory:.
             _ = c.sqlite3_exec(db, "PRAGMA journal_mode=WAL", null, null, null);
+            // Safe with WAL (crash-safe, avoids extra per-commit fsync) + faster temp/page cache.
+            _ = c.sqlite3_exec(db, "PRAGMA synchronous=NORMAL", null, null, null);
+            _ = c.sqlite3_exec(db, "PRAGMA temp_store=MEMORY", null, null, null);
+            _ = c.sqlite3_exec(db, "PRAGMA cache_size=-16000", null, null, null);
         }
 
         return SQLiteDB{
@@ -56,12 +81,113 @@ pub const SQLiteDB = struct {
         };
     }
 
+    /// Finalize all cached prepared statements (called automatically on close).
+    pub fn clearStmtCache(self: *SQLiteDB) void {
+        var it = self.stmt_cache.valueIterator();
+        while (it.next()) |entry| {
+            _ = c.sqlite3_finalize(entry.stmt);
+            self.allocator.free(entry.sql);
+        }
+        self.stmt_cache.deinit(self.allocator);
+        self.stmt_cache = .empty;
+    }
+
     /// Close database
     pub fn close(self: *SQLiteDB) void {
+        self.clearStmtCache();
         if (self.db) |db| {
             _ = c.sqlite3_close(db);
             self.db = null;
         }
+    }
+
+    fn acquireStmt(self: *SQLiteDB, sql: [:0]const u8) !AcquiredStmt {
+        const db = self.db orelse return error.NotConnected;
+        if (self.stmt_cache_cap > 0) {
+            if (self.stmt_cache.getPtr(sql)) |entry| {
+                self.stmt_use_tick +%= 1;
+                entry.use_tick = self.stmt_use_tick;
+                _ = c.sqlite3_reset(entry.stmt);
+                _ = c.sqlite3_clear_bindings(entry.stmt);
+                return .{ .stmt = entry.stmt, .cached = true };
+            }
+        }
+
+        var stmt_opt: ?*c.sqlite3_stmt = null;
+        var tail: [*c]const u8 = null;
+        const rc = c.sqlite3_prepare_v2(db, sql.ptr, @intCast(sql.len + 1), &stmt_opt, &tail);
+        if (rc != c.SQLITE_OK) {
+            std.debug.print("SQLite prepare failed: {s}\n", .{c.sqlite3_errmsg(db)});
+            return error.PrepareFailed;
+        }
+        const stmt = stmt_opt orelse return error.PrepareFailed;
+
+        // Only cache single-statement queries when caching is enabled.
+        const has_trailing = if (tail != null) blk: {
+            const rest = std.mem.trim(u8, std.mem.span(tail), " \t\r\n;");
+            break :blk rest.len > 0;
+        } else false;
+
+        if (self.stmt_cache_cap == 0 or has_trailing) {
+            return .{ .stmt = stmt, .cached = false };
+        }
+
+        if (self.stmt_cache.count() >= self.stmt_cache_cap) {
+            self.evictOldestStmt();
+        }
+
+        const owned_sql = self.allocator.dupe(u8, sql) catch {
+            return .{ .stmt = stmt, .cached = false };
+        };
+        self.stmt_use_tick +%= 1;
+        self.stmt_cache.put(self.allocator, owned_sql, .{
+            .sql = owned_sql,
+            .stmt = stmt,
+            .use_tick = self.stmt_use_tick,
+        }) catch {
+            self.allocator.free(owned_sql);
+            return .{ .stmt = stmt, .cached = false };
+        };
+
+        return .{ .stmt = stmt, .cached = true };
+    }
+
+    fn evictOldestStmt(self: *SQLiteDB) void {
+        var oldest_key: ?[]const u8 = null;
+        var oldest_tick: u64 = std.math.maxInt(u64);
+        var it = self.stmt_cache.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.use_tick <= oldest_tick) {
+                oldest_tick = kv.value_ptr.use_tick;
+                oldest_key = kv.key_ptr.*;
+            }
+        }
+        if (oldest_key) |k| {
+            if (self.stmt_cache.fetchRemove(k)) |removed| {
+                _ = c.sqlite3_finalize(removed.value.stmt);
+                self.allocator.free(removed.value.sql);
+            }
+        }
+    }
+
+    fn releaseStmt(self: *SQLiteDB, acq: AcquiredStmt, sql: [:0]const u8, invalidate: bool) void {
+        if (!acq.cached) {
+            _ = c.sqlite3_finalize(acq.stmt);
+            return;
+        }
+        if (invalidate) {
+            if (self.stmt_cache.fetchRemove(sql)) |removed| {
+                _ = c.sqlite3_finalize(removed.value.stmt);
+                self.allocator.free(removed.value.sql);
+                return;
+            }
+            _ = c.sqlite3_finalize(acq.stmt);
+            return;
+        }
+        // Always reset & clear bindings immediately so no read/write lock
+        // lingers on the cached statement between queries.
+        _ = c.sqlite3_reset(acq.stmt);
+        _ = c.sqlite3_clear_bindings(acq.stmt);
     }
 
     /// Health check: returns true if the database handle is alive and responsive.
@@ -91,18 +217,18 @@ pub const SQLiteDB = struct {
     /// Execute with parameter binding (safe against SQL injection)
     pub fn execParams(self: *SQLiteDB, sql: [:0]const u8, params: []const SqlParam) !void {
         const db = self.db orelse return error.NotConnected;
-        var stmt: ?*c.sqlite3_stmt = null;
-        const rc = c.sqlite3_prepare_v2(db, sql.ptr, @intCast(sql.len + 1), &stmt, null);
-        if (rc != c.SQLITE_OK) {
-            std.debug.print("SQLite prepare failed: {s}\n", .{c.sqlite3_errmsg(db)});
-            return error.PrepareFailed;
-        }
-        defer _ = c.sqlite3_finalize(stmt);
+        const acq = try self.acquireStmt(sql);
+        var invalidate = false;
+        defer self.releaseStmt(acq, sql, invalidate);
 
-        try bindParams(stmt, params);
+        bindParams(acq.stmt, params, false) catch |err| {
+            invalidate = true;
+            return err;
+        };
 
-        const step_rc = c.sqlite3_step(stmt);
+        const step_rc = c.sqlite3_step(acq.stmt);
         if (step_rc != c.SQLITE_DONE) {
+            if (step_rc == c.SQLITE_SCHEMA) invalidate = true;
             const diag = translateStepError(db, step_rc);
             std.debug.print("SQLite step failed: {s} (code {d})\n", .{ diag.message, step_rc });
             return diag.error_code;
@@ -114,40 +240,46 @@ pub const SQLiteDB = struct {
     /// Execute query with parameter binding
     pub fn queryParams(self: *SQLiteDB, sql: [:0]const u8, params: []const SqlParam) !ResultSet {
         const db = self.db orelse return error.NotConnected;
-        var stmt: ?*c.sqlite3_stmt = null;
-        const rc = c.sqlite3_prepare_v2(db, sql.ptr, @intCast(sql.len + 1), &stmt, null);
-        if (rc != c.SQLITE_OK) {
-            std.debug.print("SQLite prepare failed: {s}\n", .{c.sqlite3_errmsg(db)});
-            return error.PrepareFailed;
-        }
-        // Note: stmt is consumed by result set for lazy iteration, but here we eagerly fetch
-        defer _ = c.sqlite3_finalize(stmt);
+        const acq = try self.acquireStmt(sql);
+        var invalidate = false;
+        defer self.releaseStmt(acq, sql, invalidate);
 
-        try bindParams(stmt, params);
+        bindParams(acq.stmt, params, false) catch |err| {
+            invalidate = true;
+            return err;
+        };
 
         // Get column count
-        const n_cols = c.sqlite3_column_count(stmt);
-        var columns = try self.allocator.alloc([]const u8, @intCast(n_cols));
-        errdefer self.allocator.free(columns);
+        const n_cols: usize = @intCast(c.sqlite3_column_count(acq.stmt));
+        var columns = try self.allocator.alloc([]const u8, n_cols);
+        var filled_cols: usize = 0;
+        var owned_by_rs = false;
+        errdefer if (!owned_by_rs) {
+            for (columns[0..filled_cols]) |col| self.allocator.free(col);
+            self.allocator.free(columns);
+        };
 
-        for (0..@intCast(n_cols)) |i| {
-            const col_name = c.sqlite3_column_name(stmt, @intCast(i));
+        for (0..n_cols) |i| {
+            const col_name = c.sqlite3_column_name(acq.stmt, @intCast(i));
             const col_name_len = std.mem.len(col_name);
             columns[i] = try self.allocator.dupe(u8, col_name[0..col_name_len]);
+            filled_cols += 1;
         }
 
         var result_set = ResultSet.init(self.allocator, columns);
+        owned_by_rs = true;
         errdefer result_set.deinit();
 
         // Iterate through rows
         while (true) {
-            const step_rc = c.sqlite3_step(stmt);
+            const step_rc = c.sqlite3_step(acq.stmt);
 
             if (step_rc == c.SQLITE_DONE) {
                 break;
             }
 
             if (step_rc != c.SQLITE_ROW) {
+                if (step_rc == c.SQLITE_SCHEMA) invalidate = true;
                 const diag = translateStepError(db, step_rc);
                 std.debug.print("SQLite step failed during query: {s} (code {d})\n", .{ diag.message, step_rc });
                 return diag.error_code;
@@ -157,9 +289,10 @@ pub const SQLiteDB = struct {
             // natively via sqlite3_column_type + sqlite3_column_int64/float/text/blob,
             // so we map each column to its natural Cell variant and avoid the
             // parseInt/parseFloat round-trip on consumer reads.
-            var cells = try self.allocator.alloc(Cell, @intCast(n_cols));
+            var cells = try self.allocator.alloc(Cell, n_cols);
+            var filled_cells: usize = 0;
             errdefer {
-                for (cells) |cell| switch (cell) {
+                for (cells[0..filled_cells]) |cell| switch (cell) {
                     .text => |t| self.allocator.free(t),
                     .blob => |b| self.allocator.free(b),
                     else => {},
@@ -167,8 +300,9 @@ pub const SQLiteDB = struct {
                 self.allocator.free(cells);
             }
 
-            for (0..@intCast(n_cols)) |i| {
-                cells[i] = try readSqliteCell(self.allocator, stmt.?, i);
+            for (0..n_cols) |i| {
+                cells[i] = try readSqliteCell(self.allocator, acq.stmt, i);
+                filled_cells += 1;
             }
 
             try result_set.addRow(cells);
@@ -200,7 +334,9 @@ pub const SQLiteDB = struct {
         // The statement transfers to the iterator only on a successful return;
         // finalize it on any error below (bind or column allocation).
         errdefer _ = c.sqlite3_finalize(stmt);
-        try bindParams(stmt, params);
+        // SQLITE_TRANSIENT copies text/blob params into SQLite so callers can
+        // safely free temporary param buffers before stepping the iterator.
+        try bindParams(stmt, params, true);
 
         const n_cols: usize = @intCast(c.sqlite3_column_count(stmt));
         var columns = try self.allocator.alloc([]const u8, n_cols);
@@ -258,8 +394,9 @@ pub const SQLiteDB = struct {
             }
 
             var cells = try self.allocator.alloc(Cell, self.n_cols);
+            var filled_cells: usize = 0;
             errdefer {
-                for (cells) |cell| switch (cell) {
+                for (cells[0..filled_cells]) |cell| switch (cell) {
                     .text => |t| self.allocator.free(t),
                     .blob => |b| self.allocator.free(b),
                     else => {},
@@ -268,6 +405,7 @@ pub const SQLiteDB = struct {
             }
             for (0..self.n_cols) |i| {
                 cells[i] = try readSqliteCell(self.allocator, stmt, @intCast(i));
+                filled_cells += 1;
             }
             return Row{ .cells = cells, .allocator = self.allocator };
         }
@@ -297,7 +435,7 @@ pub const SQLiteDB = struct {
             c.SQLITE_FLOAT => .{ .float = c.sqlite3_column_double(stmt, @intCast(col)) },
             c.SQLITE_TEXT => blk: {
                 const text = c.sqlite3_column_text(stmt, @intCast(col)) orelse break :blk Cell{ .null = {} };
-                const text_len = std.mem.len(text);
+                const text_len: usize = @intCast(c.sqlite3_column_bytes(stmt, @intCast(col)));
                 break :blk .{ .text = try allocator.dupe(u8, text[0..text_len]) };
             },
             c.SQLITE_BLOB => blk: {
@@ -319,13 +457,14 @@ pub const SQLiteDB = struct {
         return self.last_changes;
     }
 
-    fn bindParams(stmt: ?*c.sqlite3_stmt, params: []const SqlParam) !void {
+    fn bindParams(stmt: ?*c.sqlite3_stmt, params: []const SqlParam, transient: bool) !void {
+        const destructor = if (transient) SQLITE_DESTRUCTOR_TRANSIENT else SQLITE_DESTRUCTOR_STATIC;
         for (params, 1..) |param, idx| {
             const rc = switch (param) {
                 .int => |v| c.sqlite3_bind_int64(stmt, @intCast(idx), v),
                 .real => |v| c.sqlite3_bind_double(stmt, @intCast(idx), v),
-                .text => |v| c.sqlite3_bind_text(stmt, @intCast(idx), v.ptr, @intCast(v.len), c.SQLITE_STATIC),
-                .blob => |v| c.sqlite3_bind_blob(stmt, @intCast(idx), v.ptr, @intCast(v.len), c.SQLITE_STATIC),
+                .text => |v| sqlite3_bind_text(stmt, @intCast(idx), v.ptr, @intCast(v.len), destructor),
+                .blob => |v| sqlite3_bind_blob(stmt, @intCast(idx), v.ptr, @intCast(v.len), destructor),
                 .null => c.sqlite3_bind_null(stmt, @intCast(idx)),
             };
             if (rc != c.SQLITE_OK) {
@@ -404,4 +543,67 @@ pub fn translateStepError(db: *c.sqlite3, step_rc: c_int) StepDiagnostic {
     }
 
     return diag;
+}
+
+test "sqlite: embedded NUL bytes in TEXT are preserved" {
+    const a = std.testing.allocator;
+    var db = try SQLiteDB.open(a, DBConfig.sqliteMemory());
+    defer db.close();
+
+    try db.exec("CREATE TABLE nul_t (v TEXT)");
+    const raw = "hello\x00world";
+    try db.execParams("INSERT INTO nul_t (v) VALUES (?)", &.{.{ .text = raw }});
+
+    var rs = try db.queryParams("SELECT v FROM nul_t", &.{});
+    defer rs.deinit();
+    try std.testing.expect(rs.next());
+    const got = rs.getText(0).?;
+    try std.testing.expectEqual(@as(usize, raw.len), got.len);
+    try std.testing.expectEqualSlices(u8, raw, got);
+}
+
+test "sqlite: queryIter copies transient params safely before caller frees them" {
+    const a = std.testing.allocator;
+    var db = try SQLiteDB.open(a, DBConfig.sqliteMemory());
+    defer db.close();
+
+    try db.exec("CREATE TABLE iter_t (k TEXT, v INT)");
+    try db.execParams("INSERT INTO iter_t (k, v) VALUES (?, ?)", &.{ .{ .text = "target_key" }, .{ .int = 42 } });
+
+    var iter = blk: {
+        const tmp_key = try a.dupe(u8, "target_key");
+        defer a.free(tmp_key);
+        const params = [_]SqlParam{.{ .text = tmp_key }};
+        break :blk try db.queryIter("SELECT v FROM iter_t WHERE k = ?", &params);
+    };
+    defer iter.deinit();
+
+    var row = (try iter.next()).?;
+    defer row.deinit();
+    try std.testing.expectEqual(@as(i64, 42), (try row.getInt(0)).?);
+    try std.testing.expect((try iter.next()) == null);
+}
+
+test "sqlite: statement LRU cache reuses statements and evicts oldest" {
+    const a = std.testing.allocator;
+    var db = try SQLiteDB.open(a, DBConfig.sqliteMemory());
+    defer db.close();
+    db.stmt_cache_cap = 2;
+
+    try db.exec("CREATE TABLE cache_t (id INTEGER PRIMARY KEY, val INT)");
+    for (0..5) |i| {
+        try db.execParams("INSERT INTO cache_t (val) VALUES (?)", &.{.{ .int = @intCast(i) }});
+    }
+    try std.testing.expectEqual(@as(usize, 1), db.stmt_cache.count());
+
+    var r1 = try db.queryParams("SELECT COUNT(*) FROM cache_t", &.{});
+    defer r1.deinit();
+    try std.testing.expectEqual(@as(usize, 2), db.stmt_cache.count());
+
+    // Third distinct statement triggers LRU eviction, capping size at 2.
+    var r2 = try db.queryParams("SELECT MAX(val) FROM cache_t", &.{});
+    defer r2.deinit();
+    try std.testing.expectEqual(@as(usize, 2), db.stmt_cache.count());
+    try std.testing.expect(r2.next());
+    try std.testing.expectEqual(@as(i64, 4), (try r2.getInt(0)).?);
 }

@@ -171,17 +171,11 @@ pub const DbOutbox = struct {
 
     /// Unpublished, non-dead rows oldest-first. Caller frees via `freeBatch`.
     pub fn fetchUnpublished(self: *DbOutbox, allocator: std.mem.Allocator, limit: usize) ![]OutboxRow {
-        var sql_buf: [256]u8 = undefined;
-        const sql = try std.fmt.bufPrint(
-            &sql_buf,
-            "SELECT id, event_type, payload, idempotency_key, created_at_ms, attempts FROM zfinal_outbox WHERE published_at_ms IS NULL AND dead_at_ms IS NULL ORDER BY id ASC LIMIT {d}",
-            .{limit},
+        const limit_i64: i64 = @intCast(@min(limit, @as(usize, std.math.maxInt(i64))));
+        var rs = try self.db.queryParams(
+            "SELECT id, event_type, payload, idempotency_key, created_at_ms, attempts FROM zfinal_outbox WHERE published_at_ms IS NULL AND dead_at_ms IS NULL ORDER BY id ASC LIMIT ?",
+            &.{.{ .int = limit_i64 }},
         );
-        const sql_z = try allocator.allocSentinel(u8, sql.len, 0);
-        defer allocator.free(sql_z);
-        @memcpy(sql_z[0..sql.len], sql);
-
-        var rs = try self.db.query(sql_z);
         defer rs.deinit();
 
         var list: std.ArrayList(OutboxRow) = .empty;
@@ -197,11 +191,19 @@ pub const DbOutbox = struct {
             const ik = row.getText(3) orelse "";
             const created = (try row.getInt(4)) orelse 0;
             const attempts = (try row.getInt(5)) orelse 0;
+
+            const et_copy = try allocator.dupe(u8, et);
+            errdefer allocator.free(et_copy);
+            const pl_copy = try allocator.dupe(u8, pl);
+            errdefer allocator.free(pl_copy);
+            const ik_copy = try allocator.dupe(u8, ik);
+            errdefer allocator.free(ik_copy);
+
             try list.append(allocator, .{
                 .id = id,
-                .event_type = try allocator.dupe(u8, et),
-                .payload = try allocator.dupe(u8, pl),
-                .idempotency_key = try allocator.dupe(u8, ik),
+                .event_type = et_copy,
+                .payload = pl_copy,
+                .idempotency_key = ik_copy,
                 .created_at_ms = created,
                 .attempts = attempts,
             });

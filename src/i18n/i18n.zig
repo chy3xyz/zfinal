@@ -37,10 +37,10 @@ pub const SUPPORTED_LOCALES = [_]LocaleInfo{
     .{ .code = "hi", .name = "Hindi", .native_name = "हिन्दी", .plural_rule = .one_other },
 };
 
-/// Get locale info by code
+/// Get locale info by code (case-insensitive)
 pub fn getLocaleInfo(code: []const u8) ?LocaleInfo {
     for (SUPPORTED_LOCALES) |locale| {
-        if (std.mem.eql(u8, locale.code, code)) {
+        if (std.ascii.eqlIgnoreCase(locale.code, code)) {
             return locale;
         }
     }
@@ -49,20 +49,16 @@ pub fn getLocaleInfo(code: []const u8) ?LocaleInfo {
 
 /// Detect locale from Accept-Language header
 pub fn detectLocale(accept_language: []const u8) []const u8 {
-    // Simple parsing: take the first language code
     var it = std.mem.splitScalar(u8, accept_language, ',');
-    if (it.next()) |first| {
-        const trimmed = std.mem.trim(u8, first, " ");
-        // Extract just the language code (e.g., "en-US" -> "en")
-        if (std.mem.indexOfScalar(u8, trimmed, '-')) |dash_pos| {
-            const code = trimmed[0..dash_pos];
-            if (getLocaleInfo(code) != null) return code;
-        } else if (std.mem.indexOfScalar(u8, trimmed, ';')) |semi_pos| {
-            const code = trimmed[0..semi_pos];
-            if (getLocaleInfo(code) != null) return code;
-        } else {
-            if (getLocaleInfo(trimmed) != null) return trimmed;
+    while (it.next()) |part| {
+        var tag = std.mem.trim(u8, part, " \t");
+        if (std.mem.indexOfScalar(u8, tag, ';')) |semi_pos| {
+            tag = std.mem.trim(u8, tag[0..semi_pos], " \t");
         }
+        if (std.mem.indexOfScalar(u8, tag, '-')) |dash_pos| {
+            tag = tag[0..dash_pos];
+        }
+        if (getLocaleInfo(tag)) |info| return info.code;
     }
     return "en"; // Default to English
 }
@@ -161,49 +157,92 @@ pub const I18n = struct {
         if (parsed.value != .object) return error.InvalidJson;
 
         var messages = std.StringHashMap([]const u8).init(self.allocator);
-        errdefer messages.deinit();
+        errdefer {
+            var mit = messages.iterator();
+            while (mit.next()) |e| {
+                self.allocator.free(e.key_ptr.*);
+                self.allocator.free(e.value_ptr.*);
+            }
+            messages.deinit();
+        }
 
         var plural_messages = std.StringHashMap([]const []const u8).init(self.allocator);
-        errdefer plural_messages.deinit();
+        errdefer {
+            var pit = plural_messages.iterator();
+            while (pit.next()) |e| {
+                self.allocator.free(e.key_ptr.*);
+                for (e.value_ptr.*) |s| self.allocator.free(s);
+                self.allocator.free(e.value_ptr.*);
+            }
+            plural_messages.deinit();
+        }
 
         var it = parsed.value.object.iterator();
         while (it.next()) |entry| {
             const key = try self.allocator.dupe(u8, entry.key_ptr.*);
+            errdefer self.allocator.free(key);
 
             switch (entry.value_ptr.*) {
                 .string => |s| {
                     const value = try self.allocator.dupe(u8, s);
+                    errdefer self.allocator.free(value);
                     try messages.put(key, value);
                 },
                 .array => |arr| {
                     // Plural forms
                     var forms = try self.allocator.alloc([]const u8, arr.items.len);
+                    var filled: usize = 0;
+                    errdefer {
+                        for (forms[0..filled]) |s| self.allocator.free(s);
+                        self.allocator.free(forms);
+                    }
                     for (arr.items, 0..) |item, i| {
-                        if (item == .string) {
-                            forms[i] = try self.allocator.dupe(u8, item.string);
-                        } else {
-                            forms[i] = try self.allocator.dupe(u8, "");
-                        }
+                        forms[i] = try self.allocator.dupe(u8, if (item == .string) item.string else "");
+                        filled = i + 1;
                     }
                     try plural_messages.put(key, forms);
                 },
                 else => {
                     const value = try self.allocator.dupe(u8, "");
+                    errdefer self.allocator.free(value);
                     try messages.put(key, value);
                 },
             }
         }
 
-        const locale_copy = try self.allocator.dupe(u8, locale);
-
         if (messages.count() > 0) {
-            try self.locales.put(locale_copy, messages);
+            if (self.locales.getPtr(locale)) |existing| {
+                var mit = existing.iterator();
+                while (mit.next()) |e| {
+                    self.allocator.free(e.key_ptr.*);
+                    self.allocator.free(e.value_ptr.*);
+                }
+                existing.deinit();
+                existing.* = messages;
+            } else {
+                const locale_copy = try self.allocator.dupe(u8, locale);
+                errdefer self.allocator.free(locale_copy);
+                try self.locales.put(locale_copy, messages);
+            }
         } else {
             messages.deinit();
         }
 
         if (plural_messages.count() > 0) {
-            try self.plural_locales.put(try self.allocator.dupe(u8, locale), plural_messages);
+            if (self.plural_locales.getPtr(locale)) |existing| {
+                var pit = existing.iterator();
+                while (pit.next()) |e| {
+                    self.allocator.free(e.key_ptr.*);
+                    for (e.value_ptr.*) |s| self.allocator.free(s);
+                    self.allocator.free(e.value_ptr.*);
+                }
+                existing.deinit();
+                existing.* = plural_messages;
+            } else {
+                const locale_copy = try self.allocator.dupe(u8, locale);
+                errdefer self.allocator.free(locale_copy);
+                try self.plural_locales.put(locale_copy, plural_messages);
+            }
         } else {
             plural_messages.deinit();
         }
@@ -261,10 +300,9 @@ pub const I18n = struct {
         // Try specified locale
         if (self.plural_locales.get(locale)) |messages| {
             if (messages.get(key)) |forms| {
-                if (plural_index < forms.len) {
-                    return forms[plural_index];
+                if (forms.len > 0) {
+                    return if (plural_index < forms.len) forms[plural_index] else forms[forms.len - 1];
                 }
-                return forms[forms.len - 1];
             }
         }
 
@@ -272,10 +310,9 @@ pub const I18n = struct {
         if (!std.mem.eql(u8, locale, self.default_locale)) {
             if (self.plural_locales.get(self.default_locale)) |messages| {
                 if (messages.get(key)) |forms| {
-                    if (plural_index < forms.len) {
-                        return forms[plural_index];
+                    if (forms.len > 0) {
+                        return if (plural_index < forms.len) forms[plural_index] else forms[forms.len - 1];
                     }
-                    return forms[forms.len - 1];
                 }
             }
         }
@@ -301,8 +338,8 @@ pub const I18n = struct {
 
             try result.appendSlice(self.allocator, template[pos..start]);
 
-            const end = std.mem.indexOfPos(u8, template, start, "}}") orelse {
-                try result.appendSlice(self.allocator, template[pos..]);
+            const end = std.mem.indexOfPos(u8, template, start + 2, "}}") orelse {
+                try result.appendSlice(self.allocator, template[start..]);
                 break;
             };
 
@@ -340,8 +377,8 @@ pub const I18n = struct {
 
             try result.appendSlice(self.allocator, template[pos..start]);
 
-            const end = std.mem.indexOfPos(u8, template, start, "}}") orelse {
-                try result.appendSlice(self.allocator, template[pos..]);
+            const end = std.mem.indexOfPos(u8, template, start + 2, "}}") orelse {
+                try result.appendSlice(self.allocator, template[start..]);
                 break;
             };
 
@@ -367,56 +404,54 @@ pub const I18n = struct {
 
     /// Add a translation
     pub fn add(self: *I18n, locale: []const u8, key: []const u8, value: []const u8) !void {
-        const locale_entry = try self.locales.getOrPut(locale);
-        if (!locale_entry.found_existing) {
-            locale_entry.key_ptr.* = try self.allocator.dupe(u8, locale);
-            locale_entry.value_ptr.* = std.StringHashMap([]const u8).init(self.allocator);
-        }
+        const messages = self.locales.getPtr(locale) orelse blk: {
+            const locale_copy = try self.allocator.dupe(u8, locale);
+            errdefer self.allocator.free(locale_copy);
+            try self.locales.put(locale_copy, std.StringHashMap([]const u8).init(self.allocator));
+            break :blk self.locales.getPtr(locale).?;
+        };
 
-        const messages = locale_entry.value_ptr;
-        const key_copy = try self.allocator.dupe(u8, key);
         const value_copy = try self.allocator.dupe(u8, value);
-
-        if (messages.fetchPut(key_copy, value_copy)) |kv| {
-            if (kv) |old_kv| {
-                self.allocator.free(old_kv.key);
-                self.allocator.free(old_kv.value);
-            }
-        } else |err| {
-            self.allocator.free(key_copy);
-            self.allocator.free(value_copy);
-            return err;
+        errdefer self.allocator.free(value_copy);
+        if (messages.getPtr(key)) |existing| {
+            self.allocator.free(existing.*);
+            existing.* = value_copy;
+            return;
         }
+        const key_copy = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(key_copy);
+        try messages.put(key_copy, value_copy);
     }
 
     /// Add a plural translation
     pub fn addPlural(self: *I18n, locale: []const u8, key: []const u8, forms: []const []const u8) !void {
-        const locale_entry = try self.plural_locales.getOrPut(locale);
-        if (!locale_entry.found_existing) {
-            locale_entry.key_ptr.* = try self.allocator.dupe(u8, locale);
-            locale_entry.value_ptr.* = std.StringHashMap([]const []const u8).init(self.allocator);
-        }
-
-        const messages = locale_entry.value_ptr;
-        const key_copy = try self.allocator.dupe(u8, key);
+        const messages = self.plural_locales.getPtr(locale) orelse blk: {
+            const locale_copy = try self.allocator.dupe(u8, locale);
+            errdefer self.allocator.free(locale_copy);
+            try self.plural_locales.put(locale_copy, std.StringHashMap([]const []const u8).init(self.allocator));
+            break :blk self.plural_locales.getPtr(locale).?;
+        };
 
         var forms_copy = try self.allocator.alloc([]const u8, forms.len);
+        var filled: usize = 0;
+        errdefer {
+            for (forms_copy[0..filled]) |s| self.allocator.free(s);
+            self.allocator.free(forms_copy);
+        }
         for (forms, 0..) |form, i| {
             forms_copy[i] = try self.allocator.dupe(u8, form);
+            filled = i + 1;
         }
 
-        if (messages.fetchPut(key_copy, forms_copy)) |kv| {
-            if (kv) |old_kv| {
-                self.allocator.free(old_kv.key);
-                for (old_kv.value) |s| self.allocator.free(s);
-                self.allocator.free(old_kv.value);
-            }
-        } else |err| {
-            self.allocator.free(key_copy);
-            for (forms_copy) |s| self.allocator.free(s);
-            self.allocator.free(forms_copy);
-            return err;
+        if (messages.getPtr(key)) |existing| {
+            for (existing.*) |s| self.allocator.free(s);
+            self.allocator.free(existing.*);
+            existing.* = forms_copy;
+            return;
         }
+        const key_copy = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(key_copy);
+        try messages.put(key_copy, forms_copy);
     }
 
     /// Get context value for interpolation
@@ -489,8 +524,8 @@ pub fn t_fmt(i18n: *const I18n, locale: []const u8, key: []const u8, context: an
 }
 
 /// Context helper: pluralize
-pub fn t_plural(i18n: *const I18n, locale: []const u8, key: []const u8, count: i64) []const u8 {
-    return i18n.getPlural(locale, key, count);
+pub fn t_plural(i18n: *const I18n, locale: []const u8, key: []const u8, count: i64) ![]const u8 {
+    return try i18n.getPlural(locale, key, count);
 }
 
 // ============================================================================
@@ -572,4 +607,24 @@ test "i18n plural" {
     const r2 = try i18n.getPlural("en", "items", 5);
     defer allocator.free(r2);
     try std.testing.expectEqualStrings("5 items", r2);
+
+    // Empty plural array must fall back to key instead of underflow-panicking.
+    try i18n.addPlural("en", "empty_items", &.{});
+    const r3 = try t_plural(&i18n, "en", "empty_items", 2);
+    defer allocator.free(r3);
+    try std.testing.expectEqualStrings("empty_items", r3);
+}
+
+test "i18n unclosed placeholder and detectLocale fallback" {
+    const allocator = std.testing.allocator;
+    var i18n = I18n.init(allocator, "en");
+    defer i18n.deinit();
+
+    try i18n.add("en", "broken", "Hello {{name");
+    const out = try i18n.translate("en", "broken", .{ .name = "Alice" });
+    defer allocator.free(out);
+    try std.testing.expectEqualStrings("Hello {{name", out);
+
+    try std.testing.expectEqualStrings("zh", detectLocale("xx-YY, ZH-cn;q=0.8, en;q=0.5"));
+    try std.testing.expectEqualStrings("fr", detectLocale("fr;q=0.9"));
 }

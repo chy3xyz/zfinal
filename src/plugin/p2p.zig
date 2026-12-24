@@ -43,7 +43,7 @@ pub const P2pPlugin = struct {
     /// Cap inbox size; oldest dropped when full.
     max_inbox: usize = 1024,
     /// Optional shared secret for frame HMAC (duped via `setHmacKey`).
-    hmac_key: ?[]const u8 = null,
+    hmac_key: ?[]u8 = null,
     /// Spin mutex — server runs on `std.Thread`; `std.Io.Mutex` futex is unsafe across
     /// threads under `std.testing.io`.
     mutex: std.atomic.Mutex = .unlocked,
@@ -58,20 +58,25 @@ pub const P2pPlugin = struct {
 
     pub fn init(allocator: std.mem.Allocator, port: u16) !P2pPlugin {
         const id = try std.fmt.allocPrint(allocator, "node-{d}", .{port});
+        errdefer allocator.free(id);
+        const bind_host = try allocator.dupe(u8, "127.0.0.1");
         return .{
             .allocator = allocator,
             .port = port,
-            .bind_host = try allocator.dupe(u8, "127.0.0.1"),
+            .bind_host = bind_host,
             .node_id = id,
         };
     }
 
     pub fn initWithId(allocator: std.mem.Allocator, port: u16, node_id: []const u8) !P2pPlugin {
+        const bind_host = try allocator.dupe(u8, "127.0.0.1");
+        errdefer allocator.free(bind_host);
+        const id = try allocator.dupe(u8, node_id);
         return .{
             .allocator = allocator,
             .port = port,
-            .bind_host = try allocator.dupe(u8, "127.0.0.1"),
-            .node_id = try allocator.dupe(u8, node_id),
+            .bind_host = bind_host,
+            .node_id = id,
         };
     }
 
@@ -84,8 +89,12 @@ pub const P2pPlugin = struct {
 
     /// Shared HMAC key for all mesh frames. Pass empty to clear. Caller retains `key`.
     pub fn setHmacKey(self: *P2pPlugin, key: []const u8) !void {
-        if (self.hmac_key) |old| self.allocator.free(old);
-        self.hmac_key = if (key.len == 0) null else try self.allocator.dupe(u8, key);
+        const new_key: ?[]u8 = if (key.len == 0) null else try self.allocator.dupe(u8, key);
+        if (self.hmac_key) |old| {
+            std.crypto.secureZero(u8, old);
+            self.allocator.free(old);
+        }
+        self.hmac_key = new_key;
     }
 
     fn lock(self: *P2pPlugin) void {
@@ -108,7 +117,10 @@ pub const P2pPlugin = struct {
         self.unlock();
         self.allocator.free(self.node_id);
         self.allocator.free(self.bind_host);
-        if (self.hmac_key) |k| self.allocator.free(k);
+        if (self.hmac_key) |k| {
+            std.crypto.secureZero(u8, k);
+            self.allocator.free(k);
+        }
     }
 
     pub fn plugin(self: *P2pPlugin) Plugin {
@@ -131,6 +143,7 @@ pub const P2pPlugin = struct {
 
     pub fn startListening(self: *P2pPlugin) !void {
         if (self.running.swap(true, .monotonic)) return;
+        errdefer self.running.store(false, .release);
         self.listen_ready.store(false, .monotonic);
         self.listen_failed.store(false, .monotonic);
         self.server_thread = try std.Thread.spawn(.{}, serverLoop, .{self});
@@ -164,8 +177,10 @@ pub const P2pPlugin = struct {
         for (self.peers.items) |p| {
             if (p.port == port and std.mem.eql(u8, p.host, host)) return;
         }
+        const host_copy = try self.allocator.dupe(u8, host);
+        errdefer self.allocator.free(host_copy);
         try self.peers.append(self.allocator, .{
-            .host = try self.allocator.dupe(u8, host),
+            .host = host_copy,
             .port = port,
         });
     }
@@ -217,11 +232,12 @@ pub const P2pPlugin = struct {
         if (data.len < 10) return error.NeedMoreData;
         if (!std.mem.eql(u8, data[0..4], magic)) return error.BadMagic;
         if (data[4] != version) return error.BadVersion;
-        const typ: FrameType = @fromBackingInt(@intCast(data[5]));
+        const typ = std.enums.fromInt(FrameType, data[5]) orelse return error.BadFrameType;
         const len = std.mem.readInt(u32, data[6..10], .big);
         if (len > max_len) return error.FrameTooLarge;
-        if (data.len < 10 + len) return error.NeedMoreData;
-        return .{ .typ = typ, .payload = data[10 .. 10 + len], .consumed = 10 + len };
+        const total = std.math.add(usize, 10, @as(usize, len)) catch return error.FrameTooLarge;
+        if (data.len < total) return error.NeedMoreData;
+        return .{ .typ = typ, .payload = data[10..total], .consumed = total };
     }
 
     fn sealPayload(self: *P2pPlugin, typ: FrameType, plain: []const u8) ![]u8 {
@@ -391,9 +407,13 @@ pub const P2pPlugin = struct {
             var old = self.inbox.orderedRemove(0);
             old.deinit(self.allocator);
         }
+        const from_copy = try self.allocator.dupe(u8, from);
+        errdefer self.allocator.free(from_copy);
+        const data_copy = try self.allocator.dupe(u8, data);
+        errdefer self.allocator.free(data_copy);
         try self.inbox.append(self.allocator, .{
-            .from = try self.allocator.dupe(u8, from),
-            .data = try self.allocator.dupe(u8, data),
+            .from = from_copy,
+            .data = data_copy,
         });
     }
 
@@ -479,13 +499,18 @@ test "p2p: mesh broadcast localhost" {
     try std.testing.expectEqualStrings("A", msgs[0].from);
 }
 
-test "p2p: FrameTooLarge" {
+test "p2p: FrameTooLarge and BadFrameType" {
     var hdr: [10]u8 = undefined;
     @memcpy(hdr[0..4], "ZFP2");
     hdr[4] = 1;
     hdr[5] = 0;
     std.mem.writeInt(u32, hdr[6..10], 100, .big);
     try std.testing.expectError(error.FrameTooLarge, P2pPlugin.decodeFrameLimited(&hdr, 10));
+
+    // Unknown frame type byte (255) must return BadFrameType instead of panicking.
+    hdr[5] = 0xFF;
+    std.mem.writeInt(u32, hdr[6..10], 0, .big);
+    try std.testing.expectError(error.BadFrameType, P2pPlugin.decodeFrameLimited(&hdr, 10));
 }
 
 test "p2p: peer_announce gossip adds peer" {

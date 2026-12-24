@@ -14,6 +14,7 @@ pub fn extractFromSql(allocator: std.mem.Allocator, sql: []const u8) !std.ArrayL
     if (c.sqlite3_open(":memory:", &db) != c.SQLITE_OK) {
         const msg: [*c]const u8 = if (db != null) c.sqlite3_errmsg(db) else @ptrCast("unknown");
         std.debug.print("sqlite3_open failed: {s}\n", .{msg});
+        if (db != null) _ = c.sqlite3_close(db);
         return error.SqliteOpen;
     }
     defer _ = c.sqlite3_close(db);
@@ -126,13 +127,16 @@ fn filterDdl(allocator: std.mem.Allocator, sql: []const u8) ![]const u8 {
         // Skip block comments
         if (i + 1 < sql.len and sql[i] == '/' and sql[i + 1] == '*') {
             i += 2;
+            var closed = false;
             while (i + 1 < sql.len) {
                 if (sql[i] == '*' and sql[i + 1] == '/') {
                     i += 2;
+                    closed = true;
                     break;
                 }
                 i += 1;
             }
+            if (!closed) i = sql.len;
             continue;
         }
 
@@ -169,6 +173,10 @@ fn isCreateKeyword(sql: []const u8, at: usize) bool {
     const word = "create";
     for (word, 0..) |ch, k| {
         if (std.ascii.toLower(sql[at + k]) != ch) return false;
+    }
+    if (at + 6 < sql.len) {
+        const next = sql[at + 6];
+        if (next != ' ' and next != '\t' and next != '\n' and next != '\r') return false;
     }
     return true;
 }

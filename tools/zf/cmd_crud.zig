@@ -99,20 +99,29 @@ pub fn handleAdmin(allocator: std.mem.Allocator, sql_path: []const u8, out_dir: 
 
 pub fn handleCrud(allocator: std.mem.Allocator, db_path: []const u8, table_name: []const u8) !void {
     var db: ?*sqlite_c.sqlite3 = null;
-    const rc = sqlite_c.sqlite3_open(db_path.ptr, &db);
-    if (rc != sqlite_c.SQLITE_OK) {
+    const db_path_z = try allocator.allocSentinel(u8, db_path.len, 0);
+    defer allocator.free(db_path_z);
+    @memcpy(db_path_z, db_path);
+
+    const rc = sqlite_c.sqlite3_open(db_path_z.ptr, &db);
+    if (rc != sqlite_c.SQLITE_OK or db == null) {
+        if (db) |d| _ = sqlite_c.sqlite3_close(d);
         std.debug.print("Failed to open database: {s}\n", .{db_path});
         return;
     }
     defer _ = sqlite_c.sqlite3_close(db);
 
-    // Read column info via PRAGMA
+    // Read column info via PRAGMA (escape double-quotes, avoid fixed buffer OOB)
     var stmt: ?*sqlite_c.sqlite3_stmt = null;
-    var pragma_buf: [256]u8 = undefined;
-    const pragma = try std.fmt.bufPrint(&pragma_buf, "PRAGMA table_info({s})", .{table_name});
-    pragma_buf[pragma.len] = 0;
-    const pragma_sql: [:0]const u8 = pragma_buf[0..pragma.len :0];
-    _ = sqlite_c.sqlite3_prepare_v2(db, pragma_sql.ptr, @intCast(pragma_sql.len + 1), &stmt, null);
+    var pragma_buf = std.ArrayList(u8).empty;
+    defer pragma_buf.deinit(allocator);
+    try pragma_buf.appendSlice(allocator, "PRAGMA table_info(\"");
+    for (table_name) |ch| {
+        if (ch == '"') try pragma_buf.append(allocator, '"');
+        try pragma_buf.append(allocator, ch);
+    }
+    try pragma_buf.appendSlice(allocator, "\")");
+    _ = sqlite_c.sqlite3_prepare_v2(db, pragma_buf.items.ptr, @intCast(pragma_buf.items.len), &stmt, null);
     if (stmt == null) {
         std.debug.print("Table '{s}' not found in database.\n", .{table_name});
         return;
@@ -121,25 +130,30 @@ pub fn handleCrud(allocator: std.mem.Allocator, db_path: []const u8, table_name:
 
     var table = codegen.Table{
         .name = try allocator.dupe(u8, table_name),
-        .pascal_name = try allocator.dupe(u8, table_name), // will be pascal-cased below
+        .pascal_name = try pascalCaseConvert(allocator, table_name),
         .columns = std.ArrayList(codegen.Column).empty,
         .allocator = allocator,
     };
-    allocator.free(table.pascal_name);
-    table.pascal_name = try pascalCaseConvert(allocator, table_name);
+    defer table.deinit();
 
     while (sqlite_c.sqlite3_step(stmt) == sqlite_c.SQLITE_ROW) {
-        const col_name = sqlite_c.sqlite3_column_text(stmt, 1);
+        const col_name = sqlite_c.sqlite3_column_text(stmt, 1) orelse continue;
         const col_type = sqlite_c.sqlite3_column_text(stmt, 2);
+        const col_type_slice: []const u8 = if (col_type) |ct| std.mem.span(ct) else "TEXT";
         const not_null = sqlite_c.sqlite3_column_int(stmt, 3);
         const is_pk = sqlite_c.sqlite3_column_int(stmt, 5);
 
+        const name_owned = try allocator.dupe(u8, std.mem.span(col_name));
+        errdefer allocator.free(name_owned);
+        const type_owned = try allocator.dupe(u8, col_type_slice);
+        errdefer allocator.free(type_owned);
+
         try table.columns.append(allocator, codegen.Column{
-            .name = try allocator.dupe(u8, std.mem.span(col_name)),
-            .sql_type = try allocator.dupe(u8, std.mem.span(col_type)),
+            .name = name_owned,
+            .sql_type = type_owned,
             .is_nullable = not_null == 0,
             .is_primary_key = is_pk > 0,
-            .is_auto_increment = is_pk > 0 and std.mem.startsWith(u8, std.mem.span(col_type), "INTEGER"),
+            .is_auto_increment = is_pk > 0 and std.ascii.startsWithIgnoreCase(col_type_slice, "INTEGER"),
             .default_value = null,
             .max_length = null,
         });
@@ -201,7 +215,7 @@ pub fn handleCrudFromDsn(allocator: std.mem.Allocator, dsn_url: []const u8) !voi
     for (tables.items) |*table| {
         const mp = try modulePath(allocator, table.name);
         defer allocator.free(mp);
-        try writeGeneratedFiles(allocator, table, mp, false);
+        try writeGeneratedFiles(allocator, table, mp, false, null);
     }
     try generateIntegrationTestEntry(allocator, tables.items);
 }

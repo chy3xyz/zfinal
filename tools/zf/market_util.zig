@@ -28,50 +28,78 @@ pub fn computeStripComponents(first_name: []const u8) u32 {
     return if (has_slash) 1 else 0;
 }
 
+/// Reject empty paths, NUL/backslash, absolute paths, and `.` / `..` segments.
+pub fn isSafeRelativePath(p: []const u8) bool {
+    if (p.len == 0) return false;
+    if (p[0] == '/' or p[p.len - 1] == '/') return false;
+    if (std.mem.indexOfAny(u8, p, &.{ 0, '\\' }) != null) return false;
+    var it = std.mem.splitScalar(u8, p, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /// Destination for an installed module.
 /// - `kind: plugin` → `src/plugin/<basename(id)>`
 /// - `explicit_dir` set → `<dir>/<id>` (examples/modules)
 /// - default → `vendor/marketplace/<id>`
 /// Caller owns the returned memory.
 pub fn installDestFor(allocator: std.mem.Allocator, id: []const u8, kind: []const u8, explicit_dir: ?[]const u8) ![]u8 {
+    if (!isSafeRelativePath(id)) return error.InvalidModuleId;
     if (std.mem.eql(u8, kind, "plugin")) {
-        return std.fmt.allocPrint(allocator, "src/plugin/{s}", .{basename(id)});
+        const base = basename(id);
+        if (!isSafeRelativePath(base)) return error.InvalidModuleId;
+        return std.fmt.allocPrint(allocator, "src/plugin/{s}", .{base});
     }
     if (explicit_dir) |dir| {
-        return std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, id });
+        if (dir.len == 0 or std.mem.indexOfScalar(u8, dir, 0) != null) return error.InvalidInstallDir;
+        const trimmed = std.mem.trimEnd(u8, dir, "/");
+        if (trimmed.len == 0) return error.InvalidInstallDir;
+        return std.fmt.allocPrint(allocator, "{s}/{s}", .{ trimmed, id });
     }
     return std.fmt.allocPrint(allocator, "vendor/marketplace/{s}", .{id});
 }
 
+/// Safely extract a string field from a JSON object value.
+pub fn jsonStrField(val: std.json.Value, key: []const u8) ?[]const u8 {
+    if (val != .object) return null;
+    const f = val.object.get(key) orelse return null;
+    return if (f == .string) f.string else null;
+}
+
 /// Locate a module entry by `id` inside a parsed catalog document.
 pub fn findEntry(parsed: *const std.json.Value, id: []const u8) ?std.json.Value {
+    if (parsed.* != .object) return null;
     const modules = parsed.object.get("modules") orelse return null;
+    if (modules != .array) return null;
     for (modules.array.items) |item| {
-        const mid = item.object.get("id") orelse continue;
-        if (std.mem.eql(u8, mid.string, id)) return item;
+        const mid = jsonStrField(item, "id") orelse continue;
+        if (std.mem.eql(u8, mid, id)) return item;
     }
     return null;
 }
 
 /// The `url` field of a module entry, or null when the entry has no remote artifact.
 pub fn entryUrl(entry: std.json.Value) ?[]const u8 {
-    const u = entry.object.get("url") orelse return null;
-    return u.string;
+    return jsonStrField(entry, "url");
 }
 
 /// Case-insensitive substring match against id / name / summary / tags.
 /// Null query matches everything.
 pub fn matchQuery(item: std.json.Value, query: ?[]const u8) bool {
     const q = query orelse return true;
-    const id = item.object.get("id").?.string;
-    const name = item.object.get("name").?.string;
-    const summary = item.object.get("summary").?.string;
-    if (containsIgnoreCase(id, q)) return true;
-    if (containsIgnoreCase(name, q)) return true;
-    if (containsIgnoreCase(summary, q)) return true;
+    if (item != .object) return false;
+    if (jsonStrField(item, "id")) |id| if (containsIgnoreCase(id, q)) return true;
+    if (jsonStrField(item, "name")) |name| if (containsIgnoreCase(name, q)) return true;
+    if (jsonStrField(item, "summary")) |summary| if (containsIgnoreCase(summary, q)) return true;
     if (item.object.get("tags")) |tags| {
-        for (tags.array.items) |t| {
-            if (containsIgnoreCase(t.string, q)) return true;
+        if (tags == .array) {
+            for (tags.array.items) |t| {
+                if (t == .string and containsIgnoreCase(t.string, q)) return true;
+            }
         }
     }
     return false;
@@ -170,4 +198,14 @@ test "matchQuery: case-insensitive across id/name/summary/tags" {
     try std.testing.expect(matchQuery(item, "commerce"));
     try std.testing.expect(!matchQuery(item, "nope"));
     try std.testing.expect(matchQuery(item, null));
+}
+
+test "installDestFor rejects path traversal" {
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.InvalidModuleId, installDestFor(a, "../evil", "example", null));
+    try std.testing.expectError(error.InvalidModuleId, installDestFor(a, "/etc/passwd", "example", null));
+    try std.testing.expectError(error.InvalidModuleId, installDestFor(a, "a/../../b", "plugin", null));
+    try std.testing.expect(!isSafeRelativePath("a\\b"));
+    try std.testing.expect(!isSafeRelativePath("."));
+    try std.testing.expect(isSafeRelativePath("examples/zent-shop"));
 }

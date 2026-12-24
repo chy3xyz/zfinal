@@ -147,6 +147,8 @@ ADR：[001-fiber-server.md](../.life/decisions/001-fiber-server.md)。
 
 生产契约见 [`PRODUCTION_AUDIT.md`](../PRODUCTION_AUDIT.md)。
 
+常见注入 / 边界 / 生命周期错误的逐条对照表与自检清单，见 [best_practices.md §6](best_practices.md#6-健壮性经验02817-全仓审计沉淀)。
+
 ---
 
 ## 8. HTTP 响应与拦截器（摘要）
